@@ -2,58 +2,60 @@ import SectionHead from "./SectionHead";
 
 const plans = [
   {
-    name: "Free",
-    price: "0",
-    period: "forever",
-    description: "Try MyCluely with your own Gemini API key.",
+    name: "Local STT + REST",
+    badge: "On-device speech",
+    priceLabel: "$0",
+    period: "open-source app + BYOK Gemini key",
+    description:
+      "Keep speech-to-text strictly on your Mac and send only detected question text over HTTPS.",
     features: [
-      "Full native macOS app",
-      "Microphone audio capture",
-      "24/7 Gemini Live streaming",
-      "Local STT + REST fallback",
-      "Floating HUD with pill mode",
-      "Global keyboard shortcuts",
-      "Bring your own Gemini API key",
+      "On-device Apple SFSpeechRecognizer (en-US fallback)",
+      "Seamless 60-second recognition rollover",
+      "Grammar + 0.8s silence debounce question detector",
+      "Gemini 3.8 REST cascade (3.8-flash → flash-lite → pro)",
+      "Bounded live transcript context per prompt",
+      "Main Workspace (1020×720), Settings (⌘,), & HUD (⌘⇧H)",
     ],
-    cta: "Download Free",
+    cta: "Build & Run Local Mode",
+    href: "#get-started",
     highlighted: false,
   },
   {
-    name: "Pro",
-    price: "12",
-    period: "per month",
+    name: "Cloud Live Streaming",
+    badge: "Default real-time mode",
+    priceLabel: "$0",
+    period: "open-source app + BYOK provider usage",
     description:
-      "For professionals who live in meetings and want cloud-synced intelligence.",
+      "Stream bi-directional PCM audio over WebSockets for token-by-token live transcripts and answers.",
     features: [
-      "Everything in Free",
-      "System + Mic dual audio capture",
-      "Cloud-synced Q&A history",
-      "Cross-device settings sync",
-      "Priority model access",
-      "Managed API key (no BYOK)",
-      "Advanced question detection",
-      "Email support",
+      "Gemini 3.8 Live & Extended Thinking (2,048-token budget)",
+      "OpenAI Live (gpt-live-1.1 with gpt-realtime-2.1 fallback)",
+      "Mic, System Audio, or 1.0x mixed System + Mic",
+      "Optional spoken audio answers with instant ⌘⇧P cutoff",
+      "Per-account keys isolated in Apple Keychain",
+      "Up to 30 in-memory Recent Answers per session",
     ],
-    cta: "Start 14-Day Free Trial",
+    cta: "Get Started with Live Mode",
+    href: "#get-started",
     highlighted: true,
   },
   {
-    name: "Team",
-    price: "29",
-    period: "per user / month",
+    name: "Self-Built Custom Fork",
+    badge: "MIT source tree",
+    priceLabel: "MIT",
+    period: "direct swiftc toolchain",
     description:
-      "For teams that need shared intelligence, admin controls, and compliance.",
+      "Inspect, audit, and customize every Swift module, security test, and UI frame budget locally.",
     features: [
-      "Everything in Pro",
-      "Team admin dashboard",
-      "Shared Q&A knowledge base",
-      "SSO / SAML authentication",
-      "Usage analytics & reporting",
-      "Custom system instructions",
-      "Dedicated Slack support",
-      "Volume discounts available",
+      "~4.4 MB signed MyCluely.app & 1.7 MB MyCluely.zip",
+      "Hardened Runtime ad-hoc codesigning out of the box",
+      "Offline auth, audio, lifecycle & presentation test suites",
+      "Redacted secret & path scanner (Scripts/security_scan.py)",
+      "Native layout preview harness (Scripts/preview_native.sh)",
+      "Zero SaaS lock-in, zero telemetry servers",
     ],
-    cta: "Contact Sales",
+    cta: "Explore Architecture",
+    href: "#architecture",
     highlighted: false,
   },
 ];
@@ -83,9 +85,9 @@ export default function Pricing() {
       <div className="wrap">
         <SectionHead
           index="04"
-          label="Pricing"
-          title="Start free, scale when ready"
-          copy="MyCluely is free to use with your own Gemini API key. Upgrade for cloud sync, managed keys, and team features."
+          label="Modes & BYOK"
+          title="Open-source software, bring your own key"
+          copy="MyCluely has no subscription wall, no middleman proxy servers, and no synthetic SaaS tiers. Build the native macOS app for free under the MIT License and pay only your chosen AI provider directly."
         />
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -98,21 +100,19 @@ export default function Pricing() {
                   : "panel p-6 grid gap-4 content-start"
               }
             >
-              {plan.highlighted && (
-                <p className="label text-paper">Most popular</p>
-              )}
+              <p className="label text-paper">{plan.badge}</p>
               <h3 className="type-h2">{plan.name}</h3>
               <p className="text-sm text-muted leading-relaxed">
                 {plan.description}
               </p>
 
               <div className="flex items-baseline gap-2">
-                <span className="type-h1">${plan.price}</span>
-                <span className="text-sm text-muted">/{plan.period}</span>
+                <span className="type-h1">{plan.priceLabel}</span>
+                <span className="text-sm text-muted">/ {plan.period}</span>
               </div>
 
               <a
-                href="#"
+                href={plan.href}
                 className={`btn w-full ${
                   plan.highlighted ? "btn-primary" : "btn-secondary"
                 }`}

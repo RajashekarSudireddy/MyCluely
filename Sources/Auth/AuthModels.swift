@@ -1,6 +1,6 @@
 import Foundation
 
-public enum AuthProvider: String, Codable, CaseIterable, Identifiable {
+public enum AuthProvider: String, Codable, CaseIterable, Identifiable, Sendable {
     case emailPassword = "Email & Password"
     case google = "Google"
     
@@ -16,7 +16,7 @@ public enum AuthProvider: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-public struct UserProfile: Codable, Identifiable, Equatable {
+public struct UserProfile: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public var email: String
     public var displayName: String
@@ -24,6 +24,7 @@ public struct UserProfile: Codable, Identifiable, Equatable {
     public let authProvider: AuthProvider
     public var geminiApiKey: String?
     public var openaiApiKey: String?
+    public var openRouterApiKey: String?
     public let createdAt: Date
     public var lastLoginAt: Date
     
@@ -35,6 +36,7 @@ public struct UserProfile: Codable, Identifiable, Equatable {
         authProvider: AuthProvider,
         geminiApiKey: String? = nil,
         openaiApiKey: String? = nil,
+        openRouterApiKey: String? = nil,
         createdAt: Date = Date(),
         lastLoginAt: Date = Date()
     ) {
@@ -45,12 +47,13 @@ public struct UserProfile: Codable, Identifiable, Equatable {
         self.authProvider = authProvider
         self.geminiApiKey = geminiApiKey
         self.openaiApiKey = openaiApiKey
+        self.openRouterApiKey = openRouterApiKey
         self.createdAt = createdAt
         self.lastLoginAt = lastLoginAt
     }
 }
 
-public struct StoredUserAccount: Codable, Identifiable {
+public struct StoredUserAccount: Codable, Identifiable, Sendable {
     public let id: String
     public var email: String
     public var displayName: String
@@ -61,6 +64,7 @@ public struct StoredUserAccount: Codable, Identifiable {
     public var googleSubjectId: String?
     public var geminiApiKey: String?
     public var openaiApiKey: String?
+    public var openRouterApiKey: String?
     public let createdAt: Date
     public var lastLoginAt: Date
     
@@ -75,6 +79,7 @@ public struct StoredUserAccount: Codable, Identifiable {
         googleSubjectId: String? = nil,
         geminiApiKey: String? = nil,
         openaiApiKey: String? = nil,
+        openRouterApiKey: String? = nil,
         createdAt: Date = Date(),
         lastLoginAt: Date = Date()
     ) {
@@ -88,6 +93,7 @@ public struct StoredUserAccount: Codable, Identifiable {
         self.googleSubjectId = googleSubjectId
         self.geminiApiKey = geminiApiKey
         self.openaiApiKey = openaiApiKey
+        self.openRouterApiKey = openRouterApiKey
         self.createdAt = createdAt
         self.lastLoginAt = lastLoginAt
     }
@@ -101,13 +107,14 @@ public struct StoredUserAccount: Codable, Identifiable {
             authProvider: authProvider,
             geminiApiKey: geminiApiKey,
             openaiApiKey: openaiApiKey,
+            openRouterApiKey: openRouterApiKey,
             createdAt: createdAt,
             lastLoginAt: lastLoginAt
         )
     }
 }
 
-public enum AuthError: LocalizedError, Equatable {
+public enum AuthError: LocalizedError, Equatable, Sendable {
     case emptyFields
     case invalidEmail
     case passwordTooShort
@@ -118,6 +125,7 @@ public enum AuthError: LocalizedError, Equatable {
     case googleAuthFailed(String)
     case googleAuthCancelled
     case unauthenticated
+    case backendError(String)
     
     public var errorDescription: String? {
         switch self {
@@ -141,6 +149,8 @@ public enum AuthError: LocalizedError, Equatable {
             return "Google Sign-In was cancelled."
         case .unauthenticated:
             return "Please sign in to unlock MyCluely."
+        case .backendError(let message):
+            return message
         }
     }
 }

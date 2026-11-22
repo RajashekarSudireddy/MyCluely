@@ -1,36 +1,46 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# MyCluely Companion Web Portal (`landing-page/`)
 
-## Getting Started
+Next.js 16 + React 19 + Tailwind CSS v4 marketing and technical showcase for **MyCluely**, the native Swift 6 macOS 14+ AI speech workspace and optional Floating HUD located in the parent repository.
 
-First, run the development server:
+## Alignment with Native App Specifications
+
+All copy, architecture layers, keyboard shortcuts, and model catalogs in `src/` mirror the production Swift sources documented in `../AGENTS.md` and `../ARCHITECTURE.md`:
+
+- **Windows & Shortcuts**: Resizable Main Workspace (`1020×720` default, `760×520` min), standalone scrollable Settings window (`420×640`, `⌘,`), optional non-activating Floating HUD (`440pt` full / `340pt` pill), and Carbon global hotkeys (`⌘⇧H` HUD toggle, `⌘⇧P` pause/resume).
+- **Authentication & Vault**: Local PBKDF2-HMAC-SHA256 (600,000 iterations) and Google OAuth 2.0 PKCE accounts with per-account BYOK API keys isolated in Apple Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
+- **AI Engines & Audio**: Gemini 3.8 Live (`gemini-3.8-live` and `gemini-3.8-live-extended-thinking` with 2,048-token budget), OpenAI Live (`gpt-live-1.1` with automatic `gpt-realtime-2.1` fallback), on-device Apple `SFSpeechRecognizer` with cascading Gemini 3.8 REST (`gemini-3.8-flash` -> `flash-lite` -> `pro`), and real-time 1.0x `AVAudioEngine` + `ScreenCaptureKit` audio mixing.
+- **Packaging**: Direct `swiftc` CLI compilation into a `~4.4 MB` Hardened Runtime signed `build/MyCluely.app` (`1.7 MB` `build/MyCluely.zip`), with zero Electron.
+
+## Page Sections & Anchors
+
+| Section ID | Component | Purpose |
+|---|---|---|
+| `#top` | `src/app/page.tsx` + `src/components/Hero.tsx` | Hero overview, interactive HUD preview card, and verified bundle metrics. |
+| `#features` | `src/components/Features.tsx` | Eight capability cards covering live engines, audio mixing, windows, and vault security. |
+| `#how-it-works` | `src/components/HowItWorks.tsx` | Four-step local build, authentication, Keychain BYOK setup, and session workflow. |
+| `#architecture` | `src/components/Architecture.tsx` | Four-layer Swift 6 architecture diagram and native framework stack. |
+| `#pricing` | `src/components/Pricing.tsx` | Open-source MIT / BYOK operating modes (Local STT + REST, Cloud Live, Custom Fork). |
+| `#faq` | `src/components/FAQ.tsx` | Interactive accordion answering security, audio, windowing, and model questions. |
+| `#get-started` | `src/components/CTA.tsx` | Copyable `./Scripts/check.sh && ./Scripts/run.sh` quick-build terminal card. |
+
+## Local Development
+
+Install dependencies once when online, then start the development server (serves on port `3000` by default) or run a production build:
 
 ```bash
+cd landing-page
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+```bash
+# Lint and production build check
+npm run lint
+npm run build
+```
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+To build and verify the native macOS application itself from the repository root:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+./Scripts/check.sh && ./Scripts/run.sh
+```

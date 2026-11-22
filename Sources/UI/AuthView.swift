@@ -1,9 +1,11 @@
 import SwiftUI
 import AppKit
 
+@MainActor
 public struct AuthView: View {
     @ObservedObject var appState: AppState
-    @ObservedObject var authManager: AuthManager = .shared
+    @ObservedObject var authManager: AuthManager
+    private let showsHUDControls: Bool
     
     public enum AuthTab: String, CaseIterable, Identifiable {
         case signIn = "Sign In"
@@ -19,14 +21,20 @@ public struct AuthView: View {
     @State private var confirmPassword: String = ""
     @State private var showPassword: Bool = false
     
-    public init(appState: AppState) {
+    public init(appState: AppState, showsHUDControls: Bool = true) {
         self.appState = appState
+        self.authManager = appState.authManager
+        self.showsHUDControls = showsHUDControls
     }
     
     public var body: some View {
         VStack(spacing: 0) {
             if authManager.showGoogleSheet {
-                GoogleSignInSheet(isPresented: $authManager.showGoogleSheet)
+                GoogleSignInSheet(
+                    isPresented: $authManager.showGoogleSheet,
+                    authManager: authManager,
+                    showsHUDControls: showsHUDControls
+                )
                     .transition(.asymmetric(
                         insertion: .opacity.combined(with: .scale(scale: 0.95)),
                         removal: .opacity.combined(with: .scale(scale: 0.95))
@@ -80,40 +88,43 @@ public struct AuthView: View {
     // MARK: - Header
     
     private var headerSection: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 8) {
                 ZStack {
                     Circle()
                         .fill(Theme.accentColor.opacity(0.18))
-                        .frame(width: 30, height: 30)
+                        .frame(width: 26, height: 26)
                     
                     Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 15))
+                        .font(.system(size: 13))
                         .foregroundColor(Theme.accentColor)
                 }
                 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text("MyCluely")
-                            .font(.system(size: 14, weight: .bold, design: .rounded))
-                            .foregroundColor(.primary)
-                        
-                        Text("PROTECTED")
-                            .font(.system(size: 9, weight: .black))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Theme.accentColor.opacity(0.18))
-                            .foregroundColor(Theme.accentColor)
-                            .cornerRadius(4)
-                    }
+                HStack(spacing: 6) {
+                    Text("MyCluely")
+                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                        .foregroundColor(.primary)
                     
-                    Text("Authentication required to access audio monitoring")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
+                    Text("PROTECTED")
+                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                        .font(.system(size: 8.5, weight: .black))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Theme.accentColor.opacity(0.18))
+                        .foregroundColor(Theme.accentColor)
+                        .cornerRadius(4)
                 }
                 
                 Spacer()
+
+                if showsHUDControls { HUDMinimizeButton() }
             }
+
+            Text("Authentication required to access audio monitoring")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+                .padding(.leading, 34)
         }
     }
     
@@ -237,10 +248,17 @@ public struct AuthView: View {
                         .foregroundColor(.secondary)
                         .frame(width: 16)
                     
-                    SecureField("Confirm password", text: $confirmPassword)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .onSubmit(submitForm)
+                    if showPassword {
+                        TextField("Confirm password", text: $confirmPassword)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .onSubmit(submitForm)
+                    } else {
+                        SecureField("Confirm password", text: $confirmPassword)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .onSubmit(submitForm)
+                    }
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 7)

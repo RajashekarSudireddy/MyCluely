@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" role="img" aria-labelledby="mycluely-title mycluely-desc">
+  <title id="mycluely-title">MyCluely app icon</title>
+  <desc id="mycluely-desc">A luminous white C-shaped conversation bubble surrounds three audio bars. A cyan insight spark sits in its opening, on a sculpted electric-blue macOS tile.</desc>
+  <defs>
+    <linearGradient id="tile-blue" x1="180" y1="88" x2="826" y2="952" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#319EFF"/>
+      <stop offset=".42" stop-color="#2E85FF"/>
+      <stop offset=".76" stop-color="#225EEB"/>
+      <stop offset="1" stop-color="#173BC0"/>
+    </linearGradient>
+    <radialGradient id="tile-light" cx="0" cy="0" r="1" gradientTransform="translate(288 116) rotate(55) scale(710 760)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#AAEDFF" stop-opacity=".54"/>
+      <stop offset=".5" stop-color="#83D9FF" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#83D9FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="tile-depth" cx="0" cy="0" r="1" gradientTransform="translate(844 868) rotate(-135) scale(680 620)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#142DAD" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#142DAD" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tile-rim" x1="512" y1="72" x2="512" y2="952" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity=".6"/>
+      <stop offset=".4" stop-color="#FFFFFF" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#071C75" stop-opacity=".4"/>
+    </linearGradient>
+    <linearGradient id="porcelain" x1="380" y1="230" x2="660" y2="790" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".5" stop-color="#F6FCFF"/>
+      <stop offset="1" stop-color="#D9EDFF"/>
+    </linearGradient>
+    <linearGradient id="insight" x1="708" y1="426" x2="795" y2="562" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".48" stop-color="#C5FAFF"/>
+      <stop offset="1" stop-color="#7DE5F4"/>
+    </linearGradient>
+    <filter id="tile-shadow" x="0" y="0" width="1024" height="1024" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#102656" flood-opacity=".24"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#102656" flood-opacity=".14"/>
+    </filter>
+    <filter id="mark-shadow" x="170" y="180" width="700" height="680" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="9" flood-color="#063BA7" flood-opacity=".26"/>
+    </filter>
+    <path id="tile-shape" d="M288 72H736C880 72 952 144 952 288V736C952 880 880 952 736 952H288C144 952 72 880 72 736V288C72 144 144 72 288 72Z"/>
+    <clipPath id="tile-clip"><use href="#tile-shape"/></clipPath>
+  </defs>
+
+  <!-- Transparent canvas; the inset and continuous corners belong to the icon. -->
+  <use href="#tile-shape" fill="url(#tile-blue)" filter="url(#tile-shadow)"/>
+  <g clip-path="url(#tile-clip)">
+    <path d="M72 72H952V952H72Z" fill="url(#tile-light)"/>
+    <path d="M72 72H952V952H72Z" fill="url(#tile-depth)"/>
+    <path d="M126 282C133 171 196 113 309 109H715" stroke="#FFFFFF" stroke-opacity=".14" stroke-width="3" stroke-linecap="round"/>
+  </g>
+  <use href="#tile-shape" stroke="url(#tile-rim)" stroke-width="3"/>
+
+  <!-- One open conversation loop doubles as the initial C. -->
+  <g filter="url(#mark-shadow)">
+    <path fill="url(#porcelain)" d="M735 345C688 268 604 222 510 222C354 222 230 346 230 502C230 585 267 659 325 710L306 773C302 788 316 800 330 793L417 753C446 764 478 770 510 770C604 770 688 724 735 647C746 629 741 605 722 594C704 583 680 589 669 607C635 662 576 694 510 694C398 694 306 610 306 502C306 390 398 298 510 298C576 298 635 330 669 385C680 403 704 409 722 398C741 387 746 363 735 345Z"/>
+
+    <!-- Three sturdy bars retain their rhythm when the icon is reduced. -->
+    <g fill="url(#porcelain)">
+      <rect x="392" y="444" width="62" height="116" rx="31"/>
+      <rect x="480" y="394" width="62" height="216" rx="31"/>
+      <rect x="568" y="428" width="62" height="148" rx="31"/>
+    </g>
+
+    <!-- The small, four-point signal represents a useful answer arriving. -->
+    <path fill="url(#insight)" d="M748 426C752 426 755 429 756 433L763 457C767 469 775 477 787 481L811 488C815 489 818 492 818 496C818 500 815 503 811 504L787 511C775 515 767 523 763 535L756 559C755 563 752 566 748 566C744 566 741 563 740 559L733 535C729 523 721 515 709 511L685 504C681 503 678 500 678 496C678 492 681 489 685 488L709 481C721 477 729 469 733 457L740 433C741 429 744 426 748 426Z"/>
+  </g>
+</svg>

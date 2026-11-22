@@ -36,45 +36,65 @@ public struct GoogleLogoView: View {
     }
 }
 
+@MainActor
 public struct GoogleSignInSheet: View {
-    @ObservedObject var authManager: AuthManager = .shared
+    @ObservedObject var authManager: AuthManager
     @Binding var isPresented: Bool
+    private let showsHUDControls: Bool
     
-    @State private var inputClientId: String = AuthStorage.shared.getGoogleClientId()
-    @State private var showClientIdConfig: Bool = false
+    @State private var inputClientId: String
+    @State private var showClientIdConfig: Bool
     @State private var isAuthenticating: Bool = false
     @State private var localError: String? = nil
+    @State private var authTask: Task<Void, Never>? = nil
     
-    public init(isPresented: Binding<Bool>) {
+    public init(isPresented: Binding<Bool>, authManager: AuthManager, showsHUDControls: Bool = false) {
         self._isPresented = isPresented
+        self.authManager = authManager
+        self.showsHUDControls = showsHUDControls
+        let savedClientId = authManager.googleClientID
+        self._inputClientId = State(initialValue: savedClientId)
+        self._showClientIdConfig = State(initialValue: savedClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+    
+    private var trimmedClientId: String {
+        inputClientId.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     
     public var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             // Header
-            HStack {
+            HStack(spacing: 6) {
                 HStack(spacing: 8) {
                     GoogleLogoView(size: 20)
                     Text("Sign in with Google")
+                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                         .foregroundColor(.primary)
                 }
                 
                 Spacer()
                 
-                Button(action: {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                        isPresented = false
-                    }
-                }) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundColor(.secondary.opacity(0.6))
+                if showsHUDControls {
+                    HUDMinimizeButton()
+                }
+                
+                Button(action: cancelAndClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color.primary.opacity(0.06))
+                        .clipShape(Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(Circle())
+                .accessibilityLabel("Close Google Sign-In")
+                .help("Cancel and return to sign in")
             }
             
-            Text("Choose an account to continue to MyCluely")
+            Text("Continue with your verified Google account in your browser.")
                 .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -87,12 +107,43 @@ public struct GoogleSignInSheet: View {
                     Text(error)
                         .font(.system(size: 11))
                         .foregroundColor(.red)
-                        .lineLimit(2)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.red.opacity(0.12))
                 .cornerRadius(6)
+            }
+            
+            if !trimmedClientId.isEmpty || showClientIdConfig {
+                Button(action: startRealGoogleOAuth) {
+                    HStack(spacing: 6) {
+                        if isAuthenticating {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "safari.fill")
+                        }
+                        Text(isAuthenticating ? "Waiting for Browser Sign-In…" : "Launch Browser Google Sign-In")
+                    }
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7.5)
+                    .background(
+                        trimmedClientId.isEmpty
+                            ? AnyShapeStyle(Color.primary.opacity(0.08))
+                            : AnyShapeStyle(LinearGradient(
+                                colors: [Theme.accentColor, Theme.accentColor.opacity(0.85)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ))
+                    )
+                    .foregroundColor(trimmedClientId.isEmpty ? .secondary : .white)
+                    .cornerRadius(Theme.buttonCornerRadius)
+                }
+                .buttonStyle(.plain)
+                .disabled(isAuthenticating || trimmedClientId.isEmpty)
             }
             
             // Real OAuth 2.0 PKCE with Google Cloud
@@ -119,31 +170,18 @@ public struct GoogleSignInSheet: View {
                             .font(.system(size: 10))
                             .foregroundColor(.secondary)
                         
-                        TextField("Your client ID from Google Cloud", text: $inputClientId)
+                        TextField("123456789-abc.apps.googleusercontent.com", text: $inputClientId)
                             .textFieldStyle(.plain)
                             .font(.system(size: 10.5, design: .monospaced))
                             .padding(6)
                             .background(Color.primary.opacity(0.05))
                             .cornerRadius(6)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.1), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12), lineWidth: 1))
                             .onChange(of: inputClientId) { _, newValue in
-                                AuthStorage.shared.saveGoogleClientId(newValue)
+                                authManager.saveGoogleClientID(newValue)
+                                if localError != nil { localError = nil }
                             }
-                        
-                        Button(action: startRealGoogleOAuth) {
-                            HStack {
-                                Image(systemName: "safari.fill")
-                                Text("Launch Browser Google Sign-In")
-                            }
-                            .font(.system(size: 11, weight: .medium))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(Theme.accentColor.opacity(0.2))
-                            .foregroundColor(Theme.accentColor)
-                            .cornerRadius(6)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(inputClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .onSubmit(startRealGoogleOAuth)
                     }
                     .padding(8)
                     .background(Color.primary.opacity(0.03))
@@ -152,43 +190,77 @@ public struct GoogleSignInSheet: View {
             }
         }
         .padding(16)
-        .background(
-            ZStack {
-                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
-                Theme.hudBackground
+        .background {
+            if !showsHUDControls {
+                RoundedRectangle(cornerRadius: Theme.cardCornerRadius, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
             }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: Theme.cardCornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.cardCornerRadius, style: .continuous)
-                .stroke(Theme.borderStroke, lineWidth: 1.2)
-        )
-        .shadow(color: Color.black.opacity(0.4), radius: 20, y: 10)
-        .frame(width: 360)
+        }
+        .overlay {
+            if !showsHUDControls {
+                RoundedRectangle(cornerRadius: Theme.cardCornerRadius, style: .continuous)
+                    .stroke(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
+            }
+        }
+        .frame(width: 372)
+        .onAppear {
+            if trimmedClientId.isEmpty {
+                showClientIdConfig = true
+            }
+        }
+        .onDisappear {
+            cancelActiveSignIn()
+        }
+    }
+    
+    private func cancelActiveSignIn() {
+        authTask?.cancel()
+        authTask = nil
+        GoogleOAuthService.shared.cancelSignIn()
+        isAuthenticating = false
+    }
+    
+    private func cancelAndClose() {
+        cancelActiveSignIn()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+            isPresented = false
+        }
     }
     
     private func startRealGoogleOAuth() {
         localError = nil
-        let clientId = inputClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clientId = trimmedClientId
         guard !clientId.isEmpty else {
+            showClientIdConfig = true
             localError = "Please enter a valid Google Client ID."
             return
         }
         
+        authTask?.cancel()
         isAuthenticating = true
-        Task {
+        authTask = Task { @MainActor in
             do {
                 let identity = try await GoogleOAuthService.shared.authenticateWithGoogleOAuth(clientId: clientId)
-                try await MainActor.run {
-                    try authManager.authenticateWithGoogle(identity: identity)
-                    isAuthenticating = false
-                    withAnimation {
-                        isPresented = false
-                    }
+                guard !Task.isCancelled, isPresented else { return }
+                try await authManager.signInWithGoogle(identity: identity)
+                isAuthenticating = false
+                authTask = nil
+                withAnimation {
+                    isPresented = false
                 }
+            } catch AuthError.googleAuthCancelled {
+                isAuthenticating = false
+                authTask = nil
+                if isPresented {
+                    localError = AuthError.googleAuthCancelled.localizedDescription
+                }
+            } catch is CancellationError {
+                isAuthenticating = false
+                authTask = nil
             } catch {
-                await MainActor.run {
-                    isAuthenticating = false
+                isAuthenticating = false
+                authTask = nil
+                if isPresented {
                     localError = error.localizedDescription
                 }
             }

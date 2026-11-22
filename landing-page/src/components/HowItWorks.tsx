@@ -3,27 +3,27 @@ import SectionHead from "./SectionHead";
 const steps = [
   {
     number: "01",
-    title: "Download and launch",
+    title: "Verify, build, and launch locally",
     description:
-      "Install MyCluely on your Mac. It sits quietly in your menu bar as a 2.3 MB native app — no heavy runtimes, no bloat.",
+      "Run ./Scripts/check.sh && ./Scripts/run.sh on macOS 14+. Direct swiftc compilation builds and signs build/MyCluely.app (~4.4 MB) and build/MyCluely.zip (1.7 MB) with zero Xcode project bloat.",
   },
   {
     number: "02",
-    title: "Connect your Gemini key",
+    title: "Unlock your local account vault",
     description:
-      "Click the gear icon on the floating HUD and paste your free Google Gemini API key. MyCluely connects over WebSocket instantly.",
+      "Create a local account protected by PBKDF2-HMAC-SHA256 (600,000 iterations, 128-bit salt) or sign in with Google OAuth 2.0 PKCE. Audio hardware and AI clients stay locked until authenticated.",
   },
   {
     number: "03",
-    title: "Choose an audio source",
+    title: "Configure BYOK keys in Settings (⌘,)",
     description:
-      "Select Microphone for voice Q&A, System Audio for meetings and lectures, or System + Mic for both sides of a conversation.",
+      "Open the standalone Settings window (420×640) or onboarding card to save your Google Gemini or OpenAI API key into Apple Keychain, then choose Microphone, System Audio, or mixed System + Mic.",
   },
   {
     number: "04",
-    title: "Get instant answers",
+    title: "Click Start and monitor anywhere",
     description:
-      "MyCluely listens continuously, detects questions as they are spoken, and streams concise answers in real time onto your HUD.",
+      "Capture never starts unprompted on window reopen or sign-in. Click Start (or press ⌘⇧P) to stream answers in the 1020×720 Main Workspace or toggle the non-activating Floating HUD (⌘⇧H) over meetings.",
   },
 ];
 
@@ -34,8 +34,8 @@ export default function HowItWorks() {
         <SectionHead
           index="02"
           label="How it works"
-          title="Running in under 60 seconds"
-          copy="No complex setup, no account creation flows, no server infrastructure. Download, paste your key, and start listening."
+          title="From Swift source to live HUD in seconds"
+          copy="Compile locally on macOS 14+, sign in to your hardware-backed Apple Keychain vault, connect your own Gemini or OpenAI API key, and start an explicit listening session."
         />
 
         <div>

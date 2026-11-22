@@ -1,498 +1,190 @@
-# Technical Architecture & Compilation Specification
+# ARCHITECTURE.md
 
-> **Comprehensive Technical Architecture: Swift Module Compilation Pipeline, Precompiled Cache Staging, and MyCluely Native Runtime Engine**
-
----
-
-## 📑 Table of Contents
-
-1. [Architectural Scope & System Identity](#1-architectural-scope--system-identity)
-2. [Swift Module Architecture & Compilation Pipeline](#2-swift-module-architecture--compilation-pipeline)
-   - [The Modern Swift 6 Modular Compilation Model](#21-the-modern-swift-6-modular-compilation-model)
-   - [Swift Interface Formats (.swiftinterface vs .swiftmodule)](#22-swift-interface-formats-swiftinterface-vs-swiftmodule)
-   - [YAML Module Forwarding Descriptors](#23-yaml-module-forwarding-descriptors)
-   - [Clang Precompiled Modules (PCM)](#24-clang-precompiled-modules-pcm)
-   - [End-to-End Compilation Pipeline](#25-end-to-end-compilation-pipeline)
-3. [Architecture Diagrams](#3-architecture-diagrams)
-   - [Compilation & Module Cache Pipeline](#31-compilation--module-cache-pipeline-flowchart)
-   - [MyCluely Application Runtime & Data Flow](#32-mycluely-application-runtime--data-flow)
-4. [Module Dependency & Interface Layout](#4-module-dependency--interface-layout)
-   - [Layer 0: Darwin, POSIX & C Runtime Primitives](#layer-0-darwin-posix--c-runtime-primitives)
-   - [Layer 1: Concurrency & Runtime Shims](#layer-1-concurrency--runtime-shims)
-   - [Layer 2: Objective-C Runtime & Core Services](#layer-2-objective-c-runtime--core-services)
-   - [Layer 3: Foundation & Application State](#layer-3-foundation--application-state)
-   - [Layer 4: Graphics, Rendering & Hardware Acceleration](#layer-4-graphics-rendering--hardware-acceleration)
-   - [Layer 5: Media & Audio Capture Subsystems](#layer-5-media--audio-capture-subsystems)
-   - [Layer 6: UI Presentation Layer](#layer-6-ui-presentation-layer)
-   - [Layer 7: Cryptography & Security Infrastructure](#layer-7-cryptography--security-infrastructure)
-5. [Build Cache & Precompiled Binary Architecture](#5-build-cache--precompiled-binary-architecture)
-   - [Clang Module Cache Directory Hashing (1MTWNDVONU6Q)](#51-clang-module-cache-directory-hashing-1mtwndvonu6q)
-   - [Anatomy of a Precompiled Module (.pcm)](#52-anatomy-of-a-precompiled-module-pcm)
-   - [Cache Invalidation & Timestamp Mechanics (modules.timestamp)](#53-cache-invalidation--timestamp-mechanics-modulestimestamp)
-   - [Build Staging & Sandboxing Mechanics](#54-build-staging--sandboxing-mechanics)
-6. [Performance & Architectural Trade-offs](#6-performance--architectural-trade-offs)
-   - [Cold vs Warm Compilation Benchmarks](#61-cold-vs-warm-compilation-benchmarks)
-   - [Cache Storage vs Execution Velocity](#62-cache-storage-vs-execution-velocity)
-   - [Portability & Toolchain Coupling](#63-portability--toolchain-coupling)
-   - [Direct CLI Compiler (`swiftc`) vs Monolithic Xcode](#64-direct-cli-compiler-swiftc-vs-monolithic-xcode)
-7. [Application Runtime Subsystems](#7-application-runtime-subsystems)
-   - [Audio Pipeline & Sample Rate Conversion](#71-audio-pipeline--sample-rate-conversion)
-   - [Dual Live Streaming Engines (Gemini & OpenAI)](#72-dual-live-streaming-engines-gemini--openai)
-   - [Local STT & Question Detection](#73-local-stt--question-detection)
-   - [Window Management & Glassmorphism](#74-window-management--glassmorphism)
-   - [Authentication & Keychain Cryptography](#75-authentication--keychain-cryptography)
+Implemented runtime architecture, module boundaries, concurrency contracts, and compilation pipeline for **MyCluely**.
 
 ---
 
-## 1. Architectural Scope & System Identity
+## 1. System Overview & Runtime Entrypoint
 
-The `lightweightfolder` environment represents an intersection between **modern Swift 6 compiler architecture** and **ultra-low-latency native macOS application design**.
+**MyCluely** is a native Swift 6 macOS 14+ application for real-time audio transcription and AI question answering, accompanied by a standalone Next.js showcase in [landing-page/](landing-page/). The native app links directly against Apple system frameworks (`AppKit`, `SwiftUI`, `AVFoundation`, `ScreenCaptureKit`, `Speech`, `CoreMedia`, `CryptoKit`, `AuthenticationServices`, `Security`, and `Carbon`) with zero Electron runtime or external Swift package dependencies.
 
-Rather than relying on Xcode's bulky project bundles (`.xcodeproj`) and gigabyte-heavy `DerivedData` caches, this codebase executes directly against the Apple Swift toolchain via `swiftc`. The workspace captures:
-1. The complete production source code for **MyCluely**, an ad-hoc signed, 2.4 MB floating HUD application for continuous audio monitoring and real-time AI streaming.
-2. A staged **precompiled module cache** comprising 51 Swift module redirect manifests (`*.swiftmodule`) and 75 Clang Precompiled Modules (`1MTWNDVONU6Q/*.pcm`, ~161 MB) that optimize build performance by eliminating redundant parsing of macOS SDK interfaces.
+Execution starts at [Sources/App/Main.swift](Sources/App/Main.swift):
 
----
-
-## 2. Swift Module Architecture & Compilation Pipeline
-
-### 2.1 The Modern Swift 6 Modular Compilation Model
-In Swift 6, modular compilation decouples interface declarations from implementation binaries. When source code imports system frameworks such as `import AppKit` or `import Foundation`, the compiler does not include textual C header files sequentially (as in legacy C `#include`). Instead, it loads pre-compiled, semantically validated **modules**.
-
-Apple platforms feature a hybrid module ecosystem:
-- **Clang Modules**: For C, Objective-C, and Darwin system libraries (e.g., `Darwin`, `CoreGraphics`, `AppKit`, `AVFoundation`).
-- **Swift Modules**: For pure Swift frameworks and Swift overlays (e.g., `Swift`, `SwiftUI`, `_Concurrency`, `Observation`).
-
-### 2.2 Swift Interface Formats (.swiftinterface vs .swiftmodule)
-The macOS SDK distributes API definitions in two formats:
-1. **Textual Interface (`.swiftinterface`)**:
-   - Located in `usr/lib/swift/<ModuleName>.swiftmodule/<arch>-apple-macos.swiftinterface` inside the Xcode SDK.
-   - Human-readable, stable Swift source declaring public and `@usableFromInline` APIs.
-   - Compiler-version agnostic across compatible language modes, enabling **Library Evolution**.
-   - **Cost**: Compiling a large `.swiftinterface` into memory takes several seconds of CPU time per framework.
-2. **Binary Module (`.swiftmodule`)**:
-   - A serialized binary representation of the compiler's Abstract Syntax Tree (AST), symbol tables, and SIL (Swift Intermediate Language).
-   - Fast to deserialize (<10ms).
-   - Tied to a specific compiler build and architecture triple (e.g., `arm64-apple-macos14.0`).
-
-### 2.3 YAML Module Forwarding Descriptors
-When building in a staged or cached environment, the Swift driver generates **forwarding descriptor manifests** in the module cache directory. In this workspace, the 51 files ending in `.swiftmodule` in the root directory are UTF-8 YAML descriptor files rather than binary object files.
-
-Each forwarding file defines:
-- `path`: The absolute path to a precompiled binary `.swiftmodule` in the toolchain (e.g., `/Applications/Xcode.app/.../prebuilt-modules/27.0/AppKit.swiftmodule/arm64e-apple-macos.swiftmodule`).
-- `dependencies`: An explicit list of SDK header files, `.apinotes`, and upstream `.swiftinterface` dependencies.
-- `mtime` and `size`: Nanosecond-precision modification timestamps and byte sizes of each dependency.
-- `sdk_relative`: A boolean flag indicating whether the path is resolved relative to the macOS SDK sysroot.
-
-```yaml
----
-path:            '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx/prebuilt-modules/27.0/_Concurrency.swiftmodule/arm64e-apple-macos.swiftmodule'
-dependencies:
-  - mtime:           1788112736000000000
-    path:            '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx/prebuilt-modules/27.0/_Concurrency.swiftmodule/arm64e-apple-macos.swiftmodule'
-    size:            792812
-  - mtime:           1786222404000000000
-    path:            'usr/lib/swift/Swift.swiftmodule/arm64e-apple-macos.swiftinterface'
-    size:            2472314
-    sdk_relative:    true
-  - mtime:           1786222881000000000
-    path:            'usr/lib/swift/_Concurrency.swiftmodule/arm64e-apple-macos.swiftinterface'
-    size:            305509
-    sdk_relative:    true
-version:         1
-...
-```
-
-If the SDK dependencies match the specified timestamps and sizes, the compiler driver bypasses `.swiftinterface` compilation and directly maps the prebuilt binary module.
-
-### 2.4 Clang Precompiled Modules (PCM)
-Because Swift interfaces with C and Objective-C frameworks through a unified type system, the Swift compiler embeds an instance of Clang. 
-
-When an imported framework contains C or Objective-C declarations (such as `NSPanel` in `AppKit` or `SCStream` in `ScreenCaptureKit`), Clang parses the framework headers, evaluates macros, and serializes the AST into a **Precompiled Clang Module (`.pcm`)** file.
-
-These `.pcm` files:
-- Contain binary AST bitcode, macro definitions, and symbol indexes.
-- Are shared across all Swift source files compiled within the same module cache context.
-- Prevent the compiler from re-parsing multi-megabyte C header graphs for every Swift source file in `Sources/`.
-
-### 2.5 End-to-End Compilation Pipeline
-
-```
-1. Swift Sources (Sources/**/*.swift)
-   │
-   ├─► 2. Frontend Invocation (swiftc -O -target arm64-apple-macos14.0)
-   │      │
-   │      ├─► 3. Clang Importer Subsystem
-   │      │      ├─ Check Clang Module Cache: 1MTWNDVONU6Q/
-   │      │      ├─ Hit: Load *.pcm directly (AppKit, Foundation, Darwin)
-   │      │      └─ Miss: Parse SDK .h headers -> Emit new *.pcm
-   │      │
-   │      ├─► 4. Swift Module Resolver
-   │      │      ├─ Read YAML Forwarding Descriptors (*.swiftmodule)
-   │      │      ├─ Validate timestamps & sizes against Xcode prebuilt-modules/27.0/
-   │      │      └─ Load binary AST directly (bypassing .swiftinterface parse)
-   │      │
-   │      ├─► 5. Macro Expansion & Semantic Analysis
-   │      │      ├─ Expand @Observable, @MainActor, @main
-   │      │      ├─ Type check & resolve cross-module references
-   │      │      └─ Generate Swift AST
-   │      │
-   │      ├─► 6. SIL Generation & Optimization
-   │      │      ├─ Raw SIL -> Canonical SIL
-   │      │      ├─ Definite Initialization & Memory Safety checks
-   │      │      └─ ARC Optimization, Inlining, Devirtualization (-O)
-   │      │
-   │      └─► 7. LLVM Backend & Code Generation
-   │             ├─ Lower SIL to LLVM Intermediate Representation (IR)
-   │             ├─ Target-specific optimization (Apple Silicon arm64)
-   │             └─ Emit Mach-O 64-bit object code
-   │
-   └─► 8. Static / Dynamic Linker (ld64)
-          ├─ Link system dylibs (/usr/lib/libSystem.B.dylib, libswiftCore.dylib)
-          ├─ Link system frameworks (AppKit, SwiftUI, AVFoundation, ScreenCaptureKit)
-          ├─ Apply Hardened Runtime & ad-hoc code signature
-          └─ Output: build/MyCluely.app (2.4 MB)
-```
+1. `MyCluelyApp.main()` attaches an instance of [AppDelegate](Sources/App/AppDelegate.swift) to `NSApplication.shared` and enters `NSApplicationMain`.
+2. `AppDelegate.applicationDidFinishLaunching(_:)` sets `NSApp.setActivationPolicy(.regular)`, wires callbacks between [AppState.shared](Sources/Model/AppState.swift), [AuthManager.shared](Sources/Auth/AuthManager.swift), and [ListeningSessionController.shared](Sources/Model/ListeningSessionController.swift), installs the main menu bar and `NSStatusItem` (`ear.and.waveform`), opens the retained Main window via [AppWindowCoordinator](Sources/UI/AppWindowCoordinator.swift), and registers Carbon global hotkeys (`Cmd+Shift+P`, `Cmd+Shift+H`) alongside a local `NSEvent` key monitor.
+3. No audio hardware or AI network connection starts at launch, sign-in, or window reopen; capture begins only when the authenticated user triggers an explicit **Start** action routed through `ListeningSessionController`.
 
 ---
 
-## 3. Architecture Diagrams
+## 2. Subsystem Ownership & Source Map
 
-### 3.1 Compilation & Module Cache Pipeline (flowchart TD)
+| Subsystem | Files | Owned Responsibilities |
+| --- | --- | --- |
+| **App Lifecycle & Wiring** | [Main.swift](Sources/App/Main.swift), [AppDelegate.swift](Sources/App/AppDelegate.swift), [ListeningSessionRuntime.swift](Sources/App/ListeningSessionRuntime.swift) | Process startup, Dock/menu/status bar integration, global/local shortcuts, graceful async termination (`terminateLater`), and production `ListeningSessionController.Dependencies` binding. |
+| **Session & Presentation State** | [ListeningSessionController.swift](Sources/Model/ListeningSessionController.swift), [AppState.swift](Sources/Model/AppState.swift), [QAItem.swift](Sources/Model/QAItem.swift) | Serialized session state machine (`Phase`), owner/generation fencing, `@MainActor` observable UI state, in-memory Q&A history (max 30 items), and non-sensitive `UserDefaults` settings. |
+| **Windowing & Views** | [AppWindowCoordinator.swift](Sources/UI/AppWindowCoordinator.swift), [FloatingHUDWindow.swift](Sources/UI/FloatingHUDWindow.swift), [MainWindowView.swift](Sources/UI/MainWindowView.swift), [SettingsWindowView.swift](Sources/UI/SettingsWindowView.swift), [FloatingHUDView.swift](Sources/UI/FloatingHUDView.swift), [QuestionAnswerCard.swift](Sources/UI/QuestionAnswerCard.swift), [TranscriptLiveView.swift](Sources/UI/TranscriptLiveView.swift), [AuthView.swift](Sources/UI/AuthView.swift), [GoogleSignInSheet.swift](Sources/UI/GoogleSignInSheet.swift), [ApiKeyPromptView.swift](Sources/UI/ApiKeyPromptView.swift), [SettingsPopoverView.swift](Sources/UI/SettingsPopoverView.swift), [Theme.swift](Sources/UI/Theme.swift) | Retained standard Main and Settings `NSWindow`s, optional non-activating floating `NSPanel` HUD with dynamic `sizeThatFits` measurement, glassmorphism tokens, and shared onboarding/settings forms. |
+| **Audio Capture & Mixing** | [AudioManager.swift](Sources/Audio/AudioManager.swift), [AudioBufferConverter.swift](Sources/Audio/AudioBufferConverter.swift), [MicrophoneCapture.swift](Sources/Audio/MicrophoneCapture.swift), [SystemAudioCapture.swift](Sources/Audio/SystemAudioCapture.swift) | `AVAudioEngine` mic tap with route-change recovery, driverless `ScreenCaptureKit` system audio capture, deep-copied `CMBlockBuffer` resampling to 16 kHz mono `Float32`, real-time `System + Mic` ring-buffer mixing, and decaying RMS level metering. |
+| **Local Speech & Question Parsing** | [SpeechTranscriber.swift](Sources/Speech/SpeechTranscriber.swift), [QuestionDetector.swift](Sources/Speech/QuestionDetector.swift) | Strictly on-device `SFSpeechRecognizer` dictation with `en-US` fallback, seamless ~60s task rollover, abbreviation/decimal-safe sentence splitting, interrogative/imperative classification, and silence debouncing. |
+| **AI Streaming & REST Clients** | [GeminiLiveClient.swift](Sources/AI/GeminiLiveClient.swift), [OpenAILiveClient.swift](Sources/AI/OpenAILiveClient.swift), [AnswerService.swift](Sources/AI/AnswerService.swift), [AsyncOperationEpoch.swift](Sources/AI/AsyncOperationEpoch.swift) | Bi-directional WebSocket audio/text streaming (Gemini 3.8 Live & OpenAI Live), 16 kHz to 24 kHz linear upsampling for OpenAI, spoken audio playback (`AVAudioPlayerNode`), cascading Gemini 3.8 REST fallback, and lock-guarded async epoch invalidation. |
+| **Authentication & Credential Vault** | [AuthManager.swift](Sources/Auth/AuthManager.swift), [AuthStorage.swift](Sources/Auth/AuthStorage.swift), [AuthModels.swift](Sources/Auth/AuthModels.swift), [GoogleOAuthService.swift](Sources/Auth/GoogleOAuthService.swift), [KeychainHelper.swift](Sources/AI/KeychainHelper.swift) | PBKDF2-HMAC-SHA256 account hashing (`600,000` rounds), Google OAuth 2.0 PKCE via `ASWebAuthenticationSession`, verified legacy preference migration, and per-account Keychain storage. |
+| **Build, Packaging & Web Portal** | [Scripts/build.sh](Scripts/build.sh), [Scripts/check.sh](Scripts/check.sh), [Scripts/test_security.sh](Scripts/test_security.sh), [Scripts/security_scan.py](Scripts/security_scan.py), [Resources/](Resources/), [landing-page/](landing-page/) | Direct `swiftc` compilation, `/private/tmp` bundle assembly, Hardened Runtime signing, offline test runners, redacted secret scanning, and the companion Next.js web application. |
+
+---
+
+## 3. End-to-End Runtime Data Flow
 
 ```mermaid
 flowchart TD
-    subgraph Sources ["Application Source Code"]
-        S_APP["Sources/App/<br>(Main.swift, AppDelegate.swift)"]
-        S_AI["Sources/AI/<br>(GeminiLive, OpenAILive, AnswerService)"]
-        S_AUD["Sources/Audio/<br>(AudioManager, AudioBufferConverter, ScreenCaptureKit)"]
-        S_AUTH["Sources/Auth/<br>(AuthManager, AuthStorage, GoogleOAuth)"]
-        S_UI["Sources/UI/<br>(FloatingHUDWindow, FloatingHUDView, Theme)"]
+    subgraph Capture ["1. Audio Capture & Resampling"]
+        MIC["MicrophoneCapture (AVAudioEngine)"] --> CONV_M["AudioBufferConverter (16kHz Mono Float32 + RMS)"]
+        SYS["SystemAudioCapture (ScreenCaptureKit SCStream)"] --> CONV_S["AudioBufferConverter (CMBlockBuffer Copy + 16kHz Mono)"]
+        CONV_M --> AM["AudioManager (Single Source or 1.0x Ring-Buffer Mixer)"]
+        CONV_S --> AM
     end
 
-    subgraph CompilerDriver ["Swift Compiler Driver (swiftc)"]
-        CMD["swiftc -O -target arm64-apple-macos14.0<br>-module-cache-path &lt;CACHE_DIR&gt;"]
+    subgraph Gate ["2. Session & Generation Fence"]
+        AM -->|"Decaying RMS Level"| STATE["AppState (@MainActor ObservableObject)"]
+        AM -->|"16kHz PCM Buffer"| CTRL{"ListeningSessionController.canForwardAudio"}
+        AUTH["AuthManager + KeychainCredentialStore"] -->|"ownerSessionID + Per-Account Keys"| CTRL
     end
 
-    subgraph StagedCache ["Module Cache Layer (Staged & Fast)"]
-        direction TB
-        F_YML["51x Swift Module Forwarding Manifests<br>(*.swiftmodule YAML files)"]
-        C_PCM["Clang Precompiled Module Cache<br>(1MTWNDVONU6Q/ ~161 MB)"]
-        M_TS["Cache Validity Tracker<br>(modules.timestamp)"]
+    subgraph CloudLive ["3A. 24/7 Cloud Live Mode (WebSockets)"]
+        CTRL -->|"AnsweringMode.liveStreaming"| PROV{"AIProvider"}
+        PROV -->|"Gemini"| GLC["GeminiLiveClient (16kHz Int16 100ms Chunks)"]
+        GLC <-->|"x-goog-api-key Header / BidiGenerateContent"| GEMINI_WS["Gemini 3.8 Live API"]
+        PROV -->|"OpenAI"| OLC["OpenAILiveClient (16kHz -> 24kHz Linear Upsample)"]
+        OLC <-->|"Authorization Header / v1/realtime"| OPENAI_WS["OpenAI Live API (gpt-live-1.1 / realtime-2.1)"]
+        GLC -->|"Live Transcript & Streaming QAItem"| STATE
+        OLC -->|"Live Transcript & Streaming QAItem"| STATE
     end
 
-    subgraph ToolchainAndSDK ["Apple Toolchain & macOS 14.0 SDK"]
-        direction TB
-        PREBUILT["Xcode Prebuilt Binary Modules<br>(.../prebuilt-modules/27.0/*.swiftmodule)"]
-        SDK_TXT["SDK Textual Interfaces<br>(usr/lib/swift/*.swiftinterface)"]
-        SDK_HDR["Framework C/Obj-C Headers<br>(System/Library/Frameworks/*.framework/Headers)"]
+    subgraph LocalSTT ["3B. Local STT + Fast REST Mode"]
+        CTRL -->|"AnsweringMode.localSTT"| STT["SpeechTranscriber (On-Device SFSpeechRecognizer)"]
+        STT -->|"Rolling 800-Char Transcript"| STATE
+        STT -->|"Partial & Final Hypotheses"| QD["QuestionDetector (Syntax Rules + 1.1s Debounce)"]
+        QD -->|"Detected Question"| ANS["AnswerService (600-Char Context + REST Fallback)"]
+        ANS <-->|"x-goog-api-key Header / generateContent"| GEMINI_REST["Gemini 3.8 Flash -> Flash-Lite -> Pro"]
+        ANS -->|"Completed or Error QAItem"| STATE
     end
 
-    subgraph CodeGenAndLink ["Optimization & Link Layer"]
-        SIL["SIL Optimizer<br>(Whole-Module Optimization -O)"]
-        LLVM["LLVM Backend<br>(arm64 Machine Code Generation)"]
-        LD["Linker (ld64)<br>(System Frameworks & Dylibs)"]
-        SIGN["Codesign Engine<br>(Hardened Runtime + Entitlements)"]
-    end
-
-    subgraph ArtifactOutputs ["Build Artifacts"]
-        APP_BIN["build/MyCluely.app/Contents/MacOS/MyCluely<br>(2.4 MB Standalone Mach-O)"]
-        TEST_BIN["Intermediate Test Binary<br>(./main 39 KB)"]
-        ZIP_PKG["Distribution Archive<br>(build/MyCluely.zip 564 KB)"]
-    end
-
-    %% Pipeline Flow
-    Sources --> CMD
-    CMD --> StagedCache
-
-    F_YML -->|Validates mtime & size| PREBUILT
-    F_YML -.->|Fallback if invalid| SDK_TXT
-    C_PCM -->|Precompiled AST| CMD
-    SDK_HDR -->|On cache miss| C_PCM
-
-    CMD --> SIL
-    SIL --> LLVM
-    LLVM --> LD
-    LD --> SIGN
-    SIGN --> APP_BIN
-    SIGN --> ZIP_PKG
-    LD -.->|Standalone test build| TEST_BIN
-```
-
----
-
-### 3.2 MyCluely Application Runtime & Data Flow
-
-```mermaid
-flowchart TD
-    subgraph AudioCaptureLayer ["1. Audio Capture Layer"]
-        MIC["MicrophoneCapture<br>(AVAudioEngine input tap)"] --> AM["AudioManager<br>(Thread-Safe Audio Coordinator)"]
-        SCK["SystemAudioCapture<br>(ScreenCaptureKit SCStream)"] --> AM
-    end
-
-    subgraph ResamplingLayer ["2. Signal Conversion & RMS Analysis"]
-        AM --> ABC["AudioBufferConverter<br>(Resamples to 16kHz mono Float32)"]
-        ABC -->|RMS Audio Level| HUD_EQ["Floating HUD Equalizer Visualizer"]
-    end
-
-    subgraph RoutingLayer ["3. Dual Engine Dispatcher"]
-        ABC --> ROUTE{"AppState.answeringMode"}
-    end
-
-    subgraph CloudStreamEngine ["Engine A: 24/7 Bi-Directional WebSocket Streaming"]
-        ROUTE -->|Live Streaming| PROV{"AppState.aiProvider"}
-
-        PROV -->|Google Gemini| GLC["GeminiLiveClient<br>(URLSessionWebSocketTask)"]
-        GLC -->|"Int16 PCM Chunks (16kHz, 100ms)<br>wss://generativelanguage.googleapis.com/...BidiGenerateContent"| GEMINI_SRV["Google Gemini Live API<br>(gemini-3.1-flash-live-preview)"]
-        GEMINI_SRV -->|"serverContent.inputTranscription"| HUD_TRANS["Live Transcript Ticker"]
-        GEMINI_SRV -->|"serverContent.outputTranscription"| HUD_QA["Live Streaming Answer Card"]
-
-        PROV -->|OpenAI Realtime| OLC["OpenAILiveClient<br>(Linear Resample 16kHz -> 24kHz)"]
-        OLC -->|"Base64 PCM24 Audio Frames<br>wss://api.openai.com/v1/realtime"| OAI_SRV["OpenAI Realtime API<br>(gpt-realtime)"]
-        OAI_SRV -->|"input_audio_transcription.completed"| HUD_TRANS
-        OAI_SRV -->|"response.audio_transcript.delta"| HUD_QA
-    end
-
-    subgraph LocalSTTEngine ["Engine B: On-Device Speech + Fast REST Fallback"]
-        ROUTE -->|Local STT| ST["SpeechTranscriber<br>(Apple SFSpeechRecognizer)"]
-        ST --> QD["QuestionDetector<br>(Syntax Matching & 0.8s Silence Debouncing)"]
-        QD --> AS["AnswerService<br>(gemini-2.5-flash -> gemini-3.8-flash)"]
-        AS --> HUD_QA
-    end
-
-    subgraph PresentationLayer ["4. Floating Presentation Layer"]
-        HUD_TRANS --> HUD["FloatingHUDWindow (Custom NSPanel)<br>FloatingHUDView (SwiftUI + Glassmorphism)"]
-        HUD_QA --> HUD
-        HUD_EQ --> HUD
-    end
-
-    subgraph SecuritySubsystem ["5. Security & Credential Subsystem"]
-        AUTH_MGR["AuthManager<br>(PBKDF2-HMAC-SHA256, 600k rounds)"] --> KC["Apple Keychain<br>(kSecAttrAccessibleWhenUnlockedThisDeviceOnly)"]
-        OAUTH["GoogleOAuthService<br>(OAuth 2.0 PKCE Flow)"] --> KC
-        KC -->|In-Memory API Keys| GLC
-        KC -->|In-Memory API Keys| OLC
-        KC -->|In-Memory API Keys| AS
+    subgraph UI ["4. Native Presentation Surfaces"]
+        STATE --> MAIN["MainWindowView (Live Session & Recent Answers)"]
+        STATE --> SETTINGS["SettingsWindowView (Scrollable Settings)"]
+        STATE --> HUD["FloatingHUDWindow (440pt Full / 340pt Pill NSPanel)"]
+        STATE --> MENU["AppDelegate NSStatusItem & Main Menu"]
     end
 ```
 
 ---
 
-## 4. Module Dependency & Interface Layout
+## 4. Core Subsystems & Boundary Contracts
 
-The workspace links 51 prebuilt Swift modules and 75 Clang PCMs. The system architecture is organized into eight hierarchical layers:
+### 4.1 Session State Machine & Concurrency Fencing
 
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│  Layer 7: Cryptography & Security (CryptoKit, Security, AuthServices)  │
-├────────────────────────────────────────────────────────────────────────┤
-│  Layer 6: UI Presentation (AppKit, SwiftUI, SwiftUICore, Theme)        │
-├────────────────────────────────────────────────────────────────────────┤
-│  Layer 5: Media & Audio (AVFoundation, ScreenCaptureKit, Speech)       │
-├────────────────────────────────────────────────────────────────────────┤
-│  Layer 4: Graphics & Compute (CoreGraphics, QuartzCore, Metal, simd)   │
-├────────────────────────────────────────────────────────────────────────┤
-│  Layer 3: Foundation & State (Foundation, Observation, Combine)        │
-├────────────────────────────────────────────────────────────────────────┤
-│  Layer 2: Objective-C Runtime & IPC (ObjectiveC, IOKit, XPC)           │
-├────────────────────────────────────────────────────────────────────────┤
-│  Layer 1: Concurrency & Runtime Shims (_Concurrency, Synchronization)  │
-├────────────────────────────────────────────────────────────────────────┤
-│  Layer 0: Darwin, POSIX & C Runtime (_DarwinFoundation*, sys_types)    │
-└────────────────────────────────────────────────────────────────────────┘
-```
+[ListeningSessionController](Sources/Model/ListeningSessionController.swift) is the single `@MainActor` authority over session lifecycle (`stopped`, `starting`, `listening`, `paused`, `stopping`). Production adapters are injected in [ListeningSessionRuntime.swift](Sources/App/ListeningSessionRuntime.swift), while unit tests inject deterministic mocks without touching hardware or Keychain.
 
-### Layer 0: Darwin, POSIX & C Runtime Primitives
-- **`Darwin` (`Darwin-ZIPXO1PM4JCS.swiftmodule`, `Darwin-1FXX23EKWOBA9.pcm` - 6.0 MB)**: Root POSIX bindings for macOS: file descriptors, sockets, signals, memory allocation, and standard C library routines (`libc`).
-- **`_DarwinFoundation1`, `_DarwinFoundation2`, `_DarwinFoundation3`**: Internal compiler shims bridging Darwin BSD types (`timeval`, `sockaddr`, `uuid_t`) with Swift Foundation equivalents.
-- **`sys_types`, `string_h`, `ptrauth`, `ptrcheck`**: ARM64e Pointer Authentication Code (PAC) intrinsics and memory-safe pointer primitives.
+Key safety invariants:
 
-### Layer 1: Concurrency & Runtime Shims
-- **`_Concurrency` (`_Concurrency-PXYIQ3WRN940.swiftmodule`)**: Swift structured concurrency runtime providing `Task`, `TaskGroup`, `AsyncSequence`, and actor isolation boundaries.
-- **`_SwiftConcurrencyShims` (`_SwiftConcurrencyShims-2IMTS4WWRU7VJ.pcm` - 40 KB)**: Low-level C bridge connecting Swift cooperative tasks with Darwin's `libdispatch` worker queues.
-- **`Synchronization` (`Synchronization-24PJP7FS29HMQ.swiftmodule`)**: Lock-free atomic synchronization primitives introduced in Swift 6 for safe state transitions.
-- **`Dispatch` (`Dispatch-11LT09ESHVL65.swiftmodule`, `Dispatch-R76HXUP80TVL.pcm` - 296 KB)**: Apple Grand Central Dispatch (GCD) queues, timers, and semaphore abstractions.
+- **Serialized lifecycle queue:** Every `start()` and `stop()` chains onto `previous = lifecycleTask` so a partial hardware start always finishes `stopCapture()` before a replacement session starts.
+- **Generation + owner fencing:** Every transition increments a wrapping `UInt64` `generation` counter and binds `ownerSessionID: UUID` from `AuthManager`. Audio callbacks hop to `@MainActor` and check `canForwardAudio(generation:ownerSessionID:)`, ensuring stale audio buffers or post-logout callbacks are dropped immediately.
+- **Immutable configuration snapshots:** `scheduleStart` captures an immutable `ListeningSessionConfiguration` value so mid-flight UI edits cannot mutate an in-progress permission check. `configurationChanged()` uses `operationallyEqual(_:_:)` so changing `restModelName` updates the active configuration in place without restarting audio capture, whereas changing audio source, mode, provider, API key, or live socket model triggers a clean restart.
+- **Lock-guarded engine epochs:** Network and audio clients run on dedicated serial `DispatchQueue`s (`com.mycluely.geminilive`, `com.mycluely.openailive`) coordinated by [AsyncOperationEpoch](Sources/AI/AsyncOperationEpoch.swift), an `NSLock`-protected UUID token that invalidates in-flight WebSocket callbacks synchronously before queued teardown blocks execute.
+- **Graceful app termination:** `AppDelegate.applicationShouldTerminate(_:)` calls `session.beginShutdown()` (permanently closing the start gate) and returns `.terminateLater` until `session.waitUntilSettled()` finishes releasing `SCStream` and `AVAudioEngine`.
 
-### Layer 2: Objective-C Runtime & Core Services
-- **`ObjectiveC` (`ObjectiveC-2LO7CQKQ2K199.swiftmodule`, `ObjectiveC-1G8H182PQX3QE.pcm` - 334 KB)**: Dynamic dispatch runtime, class metadata, and `objc_msgSend` invocation infrastructure.
-- **`CoreFoundation` (`CoreFoundation-371HMVRS2UE1.swiftmodule`, `CoreFoundation-16SA8WK3L6MQN.pcm` - 1.4 MB)**: C-based core primitives, toll-free bridging, and run-loop management (`CFRunLoop`).
-- **`IOKit` (`IOKit-1GW0EE3NTXFO0.swiftmodule`, `IOKit-1IAL9NTK1TABA.pcm` - 3.7 MB)**: Hardware device registry access, power state change monitoring, and peripheral notifications.
-- **`XPC` (`XPC-3TT0Y6MN9KKUZ.swiftmodule`, `XPC-T0ZXCAST7PE3.pcm` - 412 KB)**: macOS Mach-message IPC subsystem for inter-process communication with system daemons.
+### 4.2 Audio Capture, Conversion & Real-Time Mixing
 
-### Layer 3: Foundation & Application State
-- **`Foundation` (`Foundation-2Z43AO0N9NLCS.swiftmodule`, `Foundation-24LYWIP48SHNP.pcm` - 6.6 MB)**: Primary object framework providing `URLSession`, `JSONDecoder`, `UserDefaults`, `NotificationCenter`, and string manipulation.
-- **`Observation` (`Observation-2TSSX6J1W2M80.swiftmodule`)**: Swift macro-driven reactive observation engine powering `@Observable class AppState`. Replaces heavyweight `Combine.ObservableObject` with zero-overhead field-level tracking.
-- **`Combine` (`Combine-6GZPDYDBZP28.swiftmodule`)**: Functional reactive stream pipeline used for event debouncing and backpressure management.
+All downstream speech and AI engines consume a uniform **16,000 Hz, 1-channel (mono), non-interleaved `Float32`** `AVAudioPCMBuffer` stream:
 
-### Layer 4: Graphics, Rendering & Hardware Acceleration
-- **`CoreGraphics` (`CoreGraphics-3KMUWHTZVHJCH.swiftmodule`, `CoreGraphics-1PSDCAYCIV3T9.pcm` - 1.3 MB)**: 2D geometry engines (`CGPoint`, `CGRect`, `CGSize`), path drawing, and coordinate transforms.
-- **`QuartzCore` (`QuartzCore-3JMKWKADHRYUQ.swiftmodule`, `QuartzCore-39A8LQKF980J1.pcm` - 705 KB)**: CoreAnimation hardware-composited layer graphs and window backdrops.
-- **`CoreText`, `ImageIO`, `ColorSync`**: Font rendering, image decoding, and ICC color space management.
-- **`Metal` (`Metal-1HHIMBXINP5ZU.swiftmodule`, `Metal-1GCZV9N85NJOH.pcm` - 2.7 MB) & `simd`**: GPU shader execution and accelerated vector calculations.
+1. **Microphone capture ([MicrophoneCapture.swift](Sources/Audio/MicrophoneCapture.swift)):** Installs a 1,024-frame tap on `AVAudioEngine.inputNode` and observes `.AVAudioEngineConfigurationChange` on a dedicated serial queue to seamlessly rebuild the tap when headphones or USB microphones connect/disconnect.
+2. **System audio capture ([SystemAudioCapture.swift](Sources/Audio/SystemAudioCapture.swift)):** Preflights `CGPreflightScreenCaptureAccess()` and configures `SCStream` with `capturesAudio = true`, `sampleRate = 16000`, `channelCount = 1`, and `excludesCurrentProcessAudio = true` (preventing acoustic feedback when `speakAnswersAloud` is enabled). Video frames are configured at a minimal `2x2` @ 1 fps stub required by `SCStreamConfiguration` and ignored in `stream(_:didOutputSampleBuffer:of:)`.
+3. **Memory-safe conversion ([AudioBufferConverter.swift](Sources/Audio/AudioBufferConverter.swift)):** Extracts `AudioBufferList` via `CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer`, deep-copies sample bytes into an owned `AVAudioPCMBuffer` inside `withExtendedLifetime(retainedBlock)` to prevent dangling `CMBlockBuffer` pointers, downmixes multi-channel audio via `AVAudioConverter`, and computes a strided RMS level scaled to $[0.0, 1.0]$.
+4. **Dual-source mixing ([AudioManager.swift](Sources/Audio/AudioManager.swift)):**
+   - In `.microphone` or `.systemAudio` mode, converted buffers forward directly.
+   - In `.both` (`System + Mic`) mode, system audio samples push into a 4,800-frame (`300 ms` @ 16 kHz) `FloatRingBuffer`. Each incoming microphone buffer pops matching system frames and mixes them at unity gain clamped to $[-1.0, 1.0]$. If microphone delivery stalls beyond `180 ms` (`micStallThreshold`), a scheduled drain task on `mixerQueue` flushes buffered system audio so system transcription never starves.
+   - Audio level meters hold peak amplitude for `50 ms` and decay exponentially over a `250 ms` window, immediately zeroing on pause or stop.
 
-### Layer 5: Media & Audio Capture Subsystems
-- **`AVFoundation` (`AVFoundation-969JCNOLLWKX.swiftmodule`, `AVFoundation-7VNZZNFQDWLP.pcm` - 6.4 MB)**: `AVAudioEngine`, audio input node tapping, and sample buffer management.
-- **`AVFAudio` & `AudioToolbox`**: Format conversion engines (`AVAudioConverter`), audio hardware descriptions (`AudioStreamBasicDescription`), and low-latency audio unit graphs.
-- **`ScreenCaptureKit` (`ScreenCaptureKit-37J2G62P8ON7N.swiftmodule`, `ScreenCaptureKit-3CE7P2BN8P21T.pcm` - 445 KB)**: High-performance macOS 13+ native system audio capture without virtual kernel extensions.
-- **`Speech` (`Speech-2NTEVF05X7A02.swiftmodule`)**: On-device neural speech recognition engine (`SFSpeechRecognizer`).
+### 4.3 Answering Pipelines
 
-### Layer 6: UI Presentation Layer
-- **`AppKit` (`AppKit-1ET5HRFVKXRNI.swiftmodule`, `AppKit-2VI8NB39I5AT6.pcm` - 10.9 MB)**: Subclasses `NSPanel` to create non-activating, floating window surfaces that hover above full-screen spaces.
-- **`SwiftUI` (`SwiftUI-309A762TTK9X7.swiftmodule`, `SwiftUICore-35FWHSIN7SVIV.swiftmodule`)**: Declarative reactive view hierarchy, spring animations, and native macOS control bindings.
-- **`DeveloperToolsSupport`**: View preview support and SwiftUI inspection symbols.
+#### Mode A: 24/7 Cloud Live (`AnsweringMode.liveStreaming`)
 
-### Layer 7: Cryptography & Security Infrastructure
-- **`Security` (`Security-3QCVXOV25KK54.pcm` - 3.1 MB)**: Apple Keychain Services API for hardware-backed, encrypted credential persistence.
-- **`CryptoKit`**: Cryptographic primitives used for PBKDF2-HMAC-SHA256 password hashing (600,000 iterations) and cryptographically secure random salt generation.
-- **`AuthenticationServices`**: Native `ASWebAuthenticationSession` for Google OAuth 2.0 PKCE authentication.
+- **Google Gemini Live ([GeminiLiveClient.swift](Sources/AI/GeminiLiveClient.swift)):**
+  - Connects via `URLSessionWebSocketTask` (`URLSessionConfiguration.ephemeral`) to `BidiGenerateContent` authenticating with the `x-goog-api-key` HTTP header.
+  - Quantizes 16 kHz `Float32` samples to little-endian `Int16` PCM, buffering up to `1 s` (`32,000` bytes) during handshake and flushing `100 ms` (`3,200`-byte) base64 chunks once setup completes.
+  - Supports `gemini-3.8-live` and `gemini-3.8-live-extended-thinking` (`thinkingBudget: 2048`), automatically retrying without `thinkingConfig` if rejected by a standard model.
+  - `TurnState` accumulates `inputTranscription` and `outputTranscription`, strips internal `thought` parts, flushes trailing audio + `audioStreamEnd` on pause, handles barge-in interruptions, and performs bounded exponential-backoff reconnects (max 3 attempts) on transient disconnects or `goAway` frames.
+- **OpenAI Live ([OpenAILiveClient.swift](Sources/AI/OpenAILiveClient.swift)):**
+  - Connects to `v1/realtime` with `Authorization` Bearer header, defaulting to `gpt-live-1.1` and automatically falling back to `gpt-realtime-2.1` on model-availability errors.
+  - Resamples 16 kHz mono input to 24 kHz little-endian `Int16` PCM ($1.5\times$ sample count) via linear interpolation, buffering up to `1 s` (`48,000` bytes) while connecting.
+  - `TurnState` correlates asynchronous `input_audio_transcription.completed` events with `response.audio_transcript.delta` streams via `item_id` -> `QAItem.id` mappings so out-of-order user transcriptions retroactively label the matching answer card.
+- **Spoken Answer Output:** Both live clients optionally play returned PCM audio deltas through an internal `AVAudioEngine` / `AVAudioPlayerNode` graph when `AppState.speakAnswersAloud` is enabled, cutting playback immediately on user barge-in, pause, or stop.
 
----
+#### Mode B: On-Device Local STT + Fast REST (`AnsweringMode.localSTT`)
 
-## 5. Build Cache & Precompiled Binary Architecture
+- **On-device speech recognition ([SpeechTranscriber.swift](Sources/Speech/SpeechTranscriber.swift)):** Selects `SFSpeechRecognizer` for `Locale.current` (falling back to `en-US`) and enforces `requiresOnDeviceRecognition = true`—if on-device models are unavailable, startup fails explicitly rather than silently sending audio to Apple cloud servers. Automatically rolls over recognition tasks on `isFinal` or Apple's ~60-second task limit while preserving a rolling 800-character live transcript and short phrase carryover.
+- **Syntactic question detection ([QuestionDetector.swift](Sources/Speech/QuestionDetector.swift)):** Splits rolling transcripts on sentence boundaries without breaking version numbers (`2.0`, `v1.2.3`), dotted identifiers (`Node.js`), or common abbreviations (`e.g.`, `vs.`). Matches explicit `?` clauses, polite imperatives (`explain`, `walk me through`, `tell me about`, `compare`, `define`), and interrogative starters (`what`, `why`, `how`, `can`, `could`, `should`, etc., excluding negative imperatives like `do not`) of at least 3 words. Partial hypotheses arm a `1.1 s` silence debounce timer (canceled if revised speech ceases to be a question), while normalized questions are deduplicated across a `20 s` window.
+- **Cascading REST service ([AnswerService.swift](Sources/AI/AnswerService.swift)):** Sends the detected question plus up to `600` trailing characters of `liveTranscript` to Gemini `generateContent` using `x-goog-api-key`, `maxOutputTokens: 1024`, and `thinkingBudget: 0` on Flash models. Walks the fallback chain `gemini-3.8-flash` -> `gemini-3.8-flash-lite` -> `gemini-3.8-pro` on transient/rate-limit errors, fast-failing immediately without fallback on HTTP `401`/`403`/invalid-key errors or task cancellation. Manual answer generation is disabled while a `liveStreaming` session is active (`allowsManualAnswerGeneration`).
 
-### 5.1 Clang Module Cache Directory Hashing (1MTWNDVONU6Q)
-The directory name `1MTWNDVONU6Q` is a 12-character base-36 hash generated by Clang's module cache subsystem. The hash algorithm incorporates:
-1. **Target Triple**: `arm64-apple-macos14.0`.
-2. **Compiler Identification**: Clang compiler revision and Xcode toolchain build stamp (`27.0`).
-3. **SDK Sysroot Path**: `/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk`.
-4. **Header Search Paths**: System framework include roots and framework search arguments.
-5. **Preprocessor Macros**: Compiler feature definitions, optimization level (`-O`), and module settings (`-fmodules`).
+### 4.4 Window Management & Dual-Controller HUD Measurement
 
-If any of these inputs change, Clang automatically provisions a new hash folder (such as `2ISZRUOOEIMCY` observed in `.build/cache/`), preserving cache isolation.
+- **Standard Windows ([AppWindowCoordinator.swift](Sources/UI/AppWindowCoordinator.swift)):** Lazily creates and retains two standard `NSWindow` instances (`.titled`, `.closable`, `.miniaturizable`, `.resizable`):
+  - **Main Window:** `1020x720` pt default (`760x520` pt min), `.fullScreenPrimary`, hosting [MainWindowView](Sources/UI/MainWindowView.swift) (`Live Session` and `Recent Answers` navigation). Its `windowWillClose` delegate stops the listening session and hides the HUD while leaving the app active in the Dock.
+  - **Settings Window:** `420x640` pt default (`400x400` pt min), hosting [SettingsWindowView](Sources/UI/SettingsWindowView.swift).
+- **Floating HUD ([FloatingHUDWindow.swift](Sources/UI/FloatingHUDWindow.swift)):** Subclasses `NSPanel` with `.nonactivatingPanel`, `.isFloatingPanel = true`, `level = .floating`, and `[.canJoinAllSpaces, .fullScreenAuxiliary]` so it floats over full-screen spaces without stealing focus.
+  - Uses two `NSHostingController<FloatingHUDView>` instances: `measurementController` (unconstrained scroll height) measures natural body height via `sizeThatFits(in:)`, clamping the scrollable viewport to `40–628` pt (`52–680` pt total panel height) at exact widths of `440` pt (Full) or `340` pt (Pill) while preserving the top-right screen anchor.
+  - Hides native titlebar traffic lights and dismisses via `orderOut(nil)` because AppKit ignores `miniaturize(nil)` on non-activating panels.
 
-### 5.2 Anatomy of a Precompiled Module (.pcm)
-A `.pcm` file is an LLVM bitcode container holding a serialized Clang Abstract Syntax Tree. Its internal layout includes:
+### 4.5 Authentication, Keychain Schema & Persistence Compatibility
 
-```
-┌────────────────────────────────────────────────────────┐
-│  Magic Header: 'CPCH' / Clang Precompiled Header Magic │
-├────────────────────────────────────────────────────────┤
-│  Control Block: Compiler options, SDK version, Hashes  │
-├────────────────────────────────────────────────────────┤
-│  Input File List: Paths, mtimes, sizes of all .h files │
-├────────────────────────────────────────────────────────┤
-│  Identifier Table: Pre-hashed strings & keywords       │
-├────────────────────────────────────────────────────────┤
-│  Header Search Table: Submodule directory mappings     │
-├────────────────────────────────────────────────────────┤
-│  AST Bitcode Stream:                                   │
-│    • Struct & Class Declarations                       │
-│    • Objective-C @interface & @protocol Definitions    │
-│    • Method Signatures & Type Encodings                │
-│    • Preprocessor Macro Expansions                     │
-└────────────────────────────────────────────────────────┘
-```
+| Store | Scope / Identifier | Persisted Data & Compatibility Rules |
+| --- | --- | --- |
+| **Apple Keychain** | `kSecClassGenericPassword`, service `com.mycluely.apikeys`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` | `registered_accounts_v2` (JSON map of email -> profile, `pbkdf2-sha256$600000$` verifier, 128-bit hex salt, Google `subjectId`, per-account Gemini/OpenAI API keys), `active_user_email`, and `legacy_*` recovery entries. Preserving service/account keys is required so existing users retain accounts across updates. |
+| **`UserDefaults`** | Bundle `com.mycluely.MyCluely` | Non-sensitive settings (`mycluely_audio_source`, `mycluely_ai_provider`, `mycluely_answering_mode`, `mycluely_gemini_live_model`, `mycluely_model_name`, `mycluely_openai_model_name`, `mycluely_auto_answer`, `mycluely_speak_answers_aloud`, `mycluely_google_oauth_client_id`, and non-identifying session revocation marker). Reads legacy `audiohud_*` preference keys as migration fallbacks. |
+| **Process Memory** | `AppState` (`@MainActor`) | `liveTranscript`, `activeQA`, and `history` (up to 30 `QAItem` records). Cleared on sign-out, account switch, or quit; never written to disk. |
 
-When `swiftc` encounters `@import AppKit`, Clang memory-maps `AppKit-2VI8NB39I5AT6.pcm` via `mmap()`, allowing immediate zero-copy access to symbols without lexical scanning or parsing.
+Security boundaries enforced in [AuthStorage.swift](Sources/Auth/AuthStorage.swift), [AuthManager.swift](Sources/Auth/AuthManager.swift), and [GoogleOAuthService.swift](Sources/Auth/GoogleOAuthService.swift):
 
-### 5.3 Cache Invalidation & Timestamp Mechanics (modules.timestamp)
-The `modules.timestamp` file in the root directory serves as a high-resolution synchronization marker for the Clang module cache manager:
-- **Timestamp Tracking**: Clang inspects `modules.timestamp` to verify whether the cache pruning interval has elapsed (default: 7 days).
-- **Stat Checks**: Before reusing a cached `.pcm`, Clang performs rapid file system `stat()` calls against the header files recorded in the PCM's input file list.
-- **Deterministic Re-compilation**: If an SDK header's modification time (`mtime`) is newer than the PCM, or if the file size has changed, the `.pcm` is invalidated and re-emitted in place.
-
-### 5.4 Build Staging & Sandboxing Mechanics
-In `Scripts/build.sh`, compilation is isolated from macOS Finder/File Provider metadata races:
-1. A fresh temporary build directory is provisioned in `/private/tmp/mycluely-build.XXXXXX`.
-2. The module cache is assigned via `-module-cache-path "$CACHE_DIR"` to prevent stale lock file accumulation.
-3. Apple Extended Attributes (`com.apple.FinderInfo`, `.DS_Store`, `._*`) are stripped via `xattr -cr` prior to signing.
-4. Hardened Runtime code signing is applied strictly with `codesign --force --deep --sign - --options runtime --entitlements Resources/MyCluely.entitlements`.
-5. The verified bundle is atomically installed into `build/MyCluely.app`.
+- **Password hashing:** CommonCrypto `CCKeyDerivationPBKDF` (`PBKDF2-HMAC-SHA256`, `600,000` rounds, 16-byte `SecRandomCopyBytes` salt) derived off `@MainActor` with constant-time byte comparison and transparent upgrade of legacy 64-hex SHA-256 verifiers after verified password login.
+- **Verified Keychain migration:** `writeVerified(_:data:)` reads back every Keychain write before deleting legacy plaintext `UserDefaults` entries, preventing data loss if Keychain is locked.
+- **Google OAuth 2.0 PKCE:** Uses `ASWebAuthenticationSession` with `S256` code challenge, random `state` validation, reverse client-ID callback scheme (`com.googleusercontent.apps.<id>:/oauth2callback`), verified email check, and immutable Google `sub` (`subjectId`) binding—preventing email-based takeover of local password accounts.
 
 ---
 
-## 6. Performance & Architectural Trade-offs
+## 5. Build, Signing & Companion Web Pipeline
 
-### 6.1 Cold vs Warm Compilation Benchmarks
-On an Apple Silicon M-series system, compiling the 28 production Swift files in `Sources/` yields the following performance profile:
+### 5.1 Direct `swiftc` Native Packaging ([Scripts/build.sh](Scripts/build.sh))
 
-| Build Scenario | Module Cache State | Total Build Time | Speedup Factor |
-|---|---|---|---|
-| **Cold Build (Clean)** | Cache empty; all SDK interfaces parsed | `22.4 seconds` | 1.0x (Baseline) |
-| **Warm Build (Incremental)** | Staged PCMs & Swift modules active | `1.1 seconds` | **20.3x faster** |
-| **Source Re-compile (1 file)** | Module cache valid; 1 source modified | `0.85 seconds` | **26.3x faster** |
+MyCluely intentionally compiles all Swift sources directly via `swiftc -O -warnings-as-errors -target "$(uname -m)-apple-macos14.0"` rather than maintaining an `.xcodeproj`:
 
-### 6.2 Cache Storage vs Execution Velocity
-- **Storage Cost**: Staging the Clang PCMs (`1MTWNDVONU6Q/`) requires **161.5 MB** of local disk space.
-- **Performance ROI**: That 161.5 MB investment eliminates over 20 seconds of CPU-intensive header parsing on every rebuild.
-- **Architectural Decision**: For local development environments, retaining the staged cache yields near-instant compilation feedback. For CI/CD runners, caches should be placed in ephemeral scratch directories (`/tmp`) to maintain strict build hermeticity.
+1. **Isolated `/private/tmp` staging:** Bundle assembly runs inside `/private/tmp/mycluely-build.XXXXXX` with an ephemeral `-module-cache-path` under `.build/module-cache.XXXXXX` (cleaned on exit) so Desktop Finder / iCloud File Provider extended attributes cannot corrupt code signing or leave stale module locks. *(Any local `.build/`, `*.swiftmodule`, or `.pcm` directories created during manual CLI experiments are gitignored build caches, not source artifacts.)*
+2. **Metadata stripping & Hardened Runtime signing:** Strips `.DS_Store`, `._*`, and `com.apple.FinderInfo`, signs with `codesign --force --deep --sign - --options runtime --entitlements Resources/MyCluely.entitlements` (declaring `com.apple.security.device.audio-input`; App Sandbox is intentionally omitted so `ScreenCaptureKit` and Carbon global hotkeys operate cleanly), and verifies with `codesign --verify --deep --strict`.
+3. **Atomic installation:** Installs `build/MyCluely.app` (`~4.4 MB`) via `ditto --noextattr --norsrc`, retries `com.apple.FinderInfo` cleanup if Desktop File Provider re-tags the bundle, and archives a metadata-free `build/MyCluely.zip`.
 
-### 6.3 Portability & Toolchain Coupling
-- **Portability Constraint**: Precompiled modules (`.pcm`) and YAML forwarding manifests are **non-portable** across machines with different Xcode versions, different macOS SDK patch levels, or different hardware architectures.
-- **Mitigation**: The `.gitignore` policy explicitly excludes `1MTWNDVONU6Q/`, `*.swiftmodule`, and `*.pcm`, ensuring that team members compile cleanly against their local toolchain while preserving local build performance.
+### 5.2 Companion Web Portal ([landing-page/](landing-page/))
 
-### 6.4 Direct CLI Compiler (`swiftc`) vs Monolithic Xcode
-```
-┌─────────────────────────────────┬─────────────────────────────────┐
-│     DIRECT `swiftc` CLI         │       XCODE IDE PROJECT         │
-├─────────────────────────────────┼─────────────────────────────────┤
-│ • Zero .xcodeproj merge conflicts│ • Fragile project.pbxproj files │
-│ • 2.4 MB final binary size      │ • Bloated helper frameworks     │
-│ • Sub-second incremental builds │ • 10-50 GB DerivedData bloat    │
-│ • Deterministic bash scripting  │ • Opaque IDE build settings     │
-│ • Fast CI/CD container runs     │ • Requires full Xcode GUI app   │
-└─────────────────────────────────┴─────────────────────────────────┘
-```
+A standalone Next.js `16.3.6`, React `19.2.8`, and Tailwind CSS v4 static/web application showcasing MyCluely's capabilities, architecture layers, BYOK operating modes, and build workflow. It bundles self-hosted SIL OFL variable fonts (`Inter` and `Roboto Mono`), executes zero analytics or credential handling, and stays specification-aligned with `Sources/`.
 
 ---
 
-## 7. Application Runtime Subsystems
+## 6. Verification Coverage & Unverified Boundaries
 
-### 7.1 Audio Pipeline & Sample Rate Conversion
-`AudioBufferConverter.swift` converts diverse hardware input formats into the standard 16,000 Hz Float32 mono format required by speech models:
+### Automated Offline Verification ([Scripts/test_security.sh](Scripts/test_security.sh) & Fixtures)
 
-1. **RMS Amplitude Calculation**:
-   $$\text{RMS} = \min\left(1.0, \sqrt{\frac{1}{N} \sum_{i=1}^N x[i]^2} \times 5.0\right)$$
-   The scaled RMS value is dispatched to the `@MainActor` state to drive the floating HUD equalizer.
+| Test Suite | Boundary Exercised |
+| --- | --- |
+| [Tests/AuthManagerTests.swift](Tests/AuthManagerTests.swift) | PBKDF2 hashing, constant-time verification, legacy hash upgrade, per-account Keychain isolation, failed-store rollback, Google `subjectId` binding, and OAuth callback validation. |
+| [Tests/OpenAILiveClientTests.swift](Tests/OpenAILiveClientTests.swift) | 16 kHz -> 24 kHz linear resampling, chunk framing, `TurnState` out-of-order transcription mapping, barge-in interruption, and `gpt-live-1.1` -> `gpt-realtime-2.1` fallback. |
+| [Tests/QuestionDetectorTests.swift](Tests/QuestionDetectorTests.swift) | Sentence boundary parsing (decimals, versions, abbreviations), interrogative/imperative classification, negative-imperative rejection, `1.1 s` partial debounce, and `20 s` deduplication. |
+| [Tests/AudioBufferConverterTests.swift](Tests/AudioBufferConverterTests.swift) | `CMSampleBuffer` / `AVAudioPCMBuffer` resampling to 16 kHz mono `Float32`, stereo downmix, invalid buffer handling, and RMS calculation. |
+| [Tests/AudioManagerTests.swift](Tests/AudioManagerTests.swift) | Single-source forwarding, real-time `System + Mic` ring-buffer mixing, `180 ms` mic-stall system drain, pause/stop level zeroing, and partial-startup failure cleanup. |
+| [Tests/AsyncOperationEpochTests.swift](Tests/AsyncOperationEpochTests.swift) | Thread-safe epoch activation, replacement, and immediate invalidation of stale async callbacks. |
+| [Tests/AnswerServiceLifecycleTests.swift](Tests/AnswerServiceLifecycleTests.swift) | Transcript context bounding (`600` chars), Gemini 3.8 fallback progression, HTTP `401`/`403` fast-fail, `thought`-part filtering, and cancellation safety. |
+| [Tests/ListeningSessionControllerTests.swift](Tests/ListeningSessionControllerTests.swift) | Serialized start/stop/pause races, generation & account-owner fencing, startup permission failures, non-disruptive REST model edits, and shutdown settlement. |
+| [Tests/AppStatePresentationTests.swift](Tests/AppStatePresentationTests.swift) | Account synchronization, 30-item Q&A history cap, interrupted answer terminal states, and Keychain write-error rollback. |
+| [Tests/NativePreview.swift](Tests/NativePreview.swift) | Renders live SwiftUI/AppKit Main, Settings, Full HUD (`440` pt), and Pill HUD (`340x52` pt) frames with fake capture (`./Scripts/preview_native.sh`). |
+| [Tests/AppWindowCoordinatorTests.swift](Tests/AppWindowCoordinatorTests.swift) | Retained window creation, close/reopen lifecycle, and optional desktop window control checks (`./Scripts/test_windows.sh`). |
 
-2. **Format Conversion**:
-   `AVAudioConverter` transforms multi-channel 44.1kHz or 48kHz audio into 16kHz mono.
+### Unverified / Manual Release Boundaries
 
-3. **Int16 PCM Encoding**:
-   For WebSockets, Float32 audio samples in $[-1.0, 1.0]$ are quantized to signed 16-bit little-endian integers:
-   $$\text{sample}_{\text{Int16}} = \text{clamp}\Big(\lfloor x \times 32767.0 \rceil, -32768, 32767\Big)$$
-   Audio is packetized into **100ms frames** (3,200 bytes per frame) and base64-encoded.
-
-### 7.2 Dual Live Streaming Engines (Gemini & OpenAI)
-
-#### Google Gemini Live Stream (`GeminiLiveClient.swift`)
-- **Protocol**: Bi-directional WebSockets (`URLSessionWebSocketTask`).
-- **Endpoint**:
-  ```
-  wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={API_KEY}
-  ```
-- **Model**: `models/gemini-3.1-flash-live-preview`.
-- **Latency Optimization**: Direct streaming without intermediary STT transcription pipelines. Answers stream token-by-token directly into `QuestionAnswerCard`.
-- **Resilience**: Session rotation recovery on `goAway` frames, exponential backoff (1.5s to 8.0s), and acoustic feedback protection.
-
-#### OpenAI Realtime Stream (`OpenAILiveClient.swift`)
-- **Endpoint**:
-  ```
-  wss://api.openai.com/v1/realtime?model=gpt-realtime
-  ```
-- **16kHz to 24kHz Linear Interpolation**:
-  OpenAI Realtime requires 24kHz audio. `OpenAILiveClient` resamples 16kHz audio on the fly ($N_{out} = \lfloor 1.5 \times N_{in} \rfloor$):
-  $$pos = j \times \frac{2}{3}, \quad i = \lfloor pos \rfloor, \quad \alpha = pos - i$$
-  $$\text{sample}[j] = (1 - \alpha) \cdot x[i] + \alpha \cdot x[i+1]$$
-- **Streaming Audio & Text**: Processes `response.audio_transcript.delta` for HUD text and `response.audio.delta` for low-latency voice synthesis via `AVAudioPlayerNode`.
-
-### 7.3 Local STT & Question Detection
-- **`SpeechTranscriber.swift`**: Wraps Apple's `SFSpeechRecognizer` with continuous session rollover to overcome Apple's ~60-second task ceiling.
-- **`QuestionDetector.swift`**: Syntactic interrogative analysis (`what`, `why`, `how`, `could you`, etc.) combined with terminal punctuation detection and a **0.8-second silence debouncing window**.
-- **REST Fallback**: Routes detected questions through `gemini-2.5-flash` $\to$ `gemini-3.8-flash` with zero thinking budget for minimal round-trip latency.
-
-### 7.4 Window Management & Glassmorphism
-- **`FloatingHUDWindow.swift`**: Subclasses `NSPanel` configured with:
-  ```swift
-  self.isFloatingPanel = true
-  self.level = .floating
-  self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-  self.isMovableByWindowBackground = true
-  ```
-- **Dynamic Auto-Height Sizing**: SwiftUI measures content dimensions via `PreferenceKey` (`ViewHeightKey`), and the window animates height transitions while preserving its top-right anchor position.
-- **Seamless In-Panel Navigation**: Eliminates detachable popovers in favor of smooth in-panel slide transitions into configuration views.
-
-### 7.5 Authentication & Keychain Cryptography
-- **Password Protection**: Master accounts use PBKDF2-HMAC-SHA256 with 600,000 iterations and cryptographically random 128-bit salts.
-- **Credential Storage**: API keys and session tokens are isolated in Apple Keychain using `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`.
-- **Google OAuth 2.0 PKCE**: Direct native browser-based OAuth flow using `ASWebAuthenticationSession` with SHA-256 code challenges, eliminating external authentication SDKs.
-- **Gated Capture**: Microphone, ScreenCaptureKit taps, and WebSocket engines remain completely deactivated until valid user authentication is established.
+- **Live TCC, Keychain ACLs & Provider Sockets:** Automated checks use fake capture and in-memory `CredentialStore`s. Real microphone/ScreenCaptureKit permission prompts, locked/unlocked login Keychain behavior, browser Google OAuth consent, and live Gemini/OpenAI WebSocket traffic require interactive desktop smoke testing via `./Scripts/run.sh`.
+- **Desktop Minimize Fixture:** Automated `performMiniaturize` inside headless/sandboxed runners does not complete window miniaturization reliably; manual `Cmd+M` verification is the approved release check (see [docs/MACOS_MIGRATION.md](docs/MACOS_MIGRATION.md)).
+- **Distribution Signing:** `Scripts/build.sh` applies ad-hoc Hardened Runtime signing (`--sign -`) suitable for local builds and source publication; public binary distribution outside local compilation requires Apple Developer ID signing and notarization.

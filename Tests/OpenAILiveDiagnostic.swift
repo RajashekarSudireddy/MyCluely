@@ -1,7 +1,7 @@
 import Foundation
 
-// Quick diagnostic script to inspect OpenAI Realtime WebSocket handshake & responses
-let modelToTest = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "gpt-realtime"
+// Quick diagnostic script to inspect OpenAI Live / Realtime WebSocket handshake & responses
+let modelToTest = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "gpt-live-1.1"
 guard ProcessInfo.processInfo.environment["MYCLUELY_RUN_LIVE_TESTS"] == "1",
       let apiKey = ProcessInfo.processInfo.environment["OPENAI_API_KEY"], !apiKey.isEmpty else {
     print("Set MYCLUELY_RUN_LIVE_TESTS=1 and OPENAI_API_KEY to run this network diagnostic.")

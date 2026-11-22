@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="180 180 680 680" fill="currentColor" role="img" aria-labelledby="mycluely-symbol-title mycluely-symbol-desc">
+  <title id="mycluely-symbol-title">MyCluely symbol</title>
+  <desc id="mycluely-symbol-desc">A C-shaped conversation bubble, three audio bars, and an insight spark, in a single color.</desc>
+  <path d="M735 345C688 268 604 222 510 222C354 222 230 346 230 502C230 585 267 659 325 710L306 773C302 788 316 800 330 793L417 753C446 764 478 770 510 770C604 770 688 724 735 647C746 629 741 605 722 594C704 583 680 589 669 607C635 662 576 694 510 694C398 694 306 610 306 502C306 390 398 298 510 298C576 298 635 330 669 385C680 403 704 409 722 398C741 387 746 363 735 345Z"/>
+  <rect x="392" y="444" width="62" height="116" rx="31"/>
+  <rect x="480" y="394" width="62" height="216" rx="31"/>
+  <rect x="568" y="428" width="62" height="148" rx="31"/>
+  <path d="M748 426C752 426 755 429 756 433L763 457C767 469 775 477 787 481L811 488C815 489 818 492 818 496C818 500 815 503 811 504L787 511C775 515 767 523 763 535L756 559C755 563 752 566 748 566C744 566 741 563 740 559L733 535C729 523 721 515 709 511L685 504C681 503 678 500 678 496C678 492 681 489 685 488L709 481C721 477 729 469 733 457L740 433C741 429 744 426 748 426Z"/>
+</svg>

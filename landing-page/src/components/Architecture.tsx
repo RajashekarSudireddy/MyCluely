@@ -3,38 +3,38 @@ import SectionHead from "./SectionHead";
 const layers = [
   {
     index: "L1",
-    title: "Audio capture layer",
+    title: "Audio capture & mixing layer",
     items: [
-      { name: "MicrophoneCapture", tech: "AVAudioEngine" },
-      { name: "SystemAudioCapture", tech: "ScreenCaptureKit" },
-      { name: "AudioManager", tech: "Thread-safe coordinator" },
+      { name: "MicrophoneCapture", tech: "AVAudioEngine + route recovery" },
+      { name: "SystemAudioCapture", tech: "ScreenCaptureKit SCStream" },
+      { name: "AudioManager", tech: "1.0x real-time PCM mixer" },
     ],
   },
   {
     index: "L2",
-    title: "Audio processing",
+    title: "Signal conversion, session & vault",
     items: [
-      { name: "AudioBufferConverter", tech: "16kHz mono Float32" },
-      { name: "PCM byte transform", tech: "Int16 little-endian" },
-      { name: "RMS level meter", tech: "Real-time visualizer" },
+      { name: "AudioBufferConverter", tech: "Owned 16kHz mono Float32" },
+      { name: "ListeningSessionController", tech: "Serialized lifecycle & epochs" },
+      { name: "AuthManager + Keychain", tech: "PBKDF2 600k & OAuth 2.0 PKCE" },
     ],
   },
   {
     index: "L3",
-    title: "Intelligence engines",
+    title: "Dual intelligence & fallback engines",
     items: [
-      { name: "Gemini Live client", tech: "WebSocket streaming" },
-      { name: "Speech transcriber", tech: "Apple SFSpeech" },
-      { name: "Question detector", tech: "Grammar + debounce" },
+      { name: "Gemini 3.8 Live", tech: "gemini-3.8-live / extended-thinking" },
+      { name: "OpenAI Live", tech: "gpt-live-1.1 → gpt-realtime-2.1" },
+      { name: "Local STT + Gemini REST", tech: "SFSpeech + 3.8-flash → lite → pro" },
     ],
   },
   {
     index: "L4",
-    title: "Presentation layer",
+    title: "Native AppKit + SwiftUI presentation",
     items: [
-      { name: "FloatingHUDWindow", tech: "NSPanel + SwiftUI" },
-      { name: "HUD theme", tech: "Native materials" },
-      { name: "Dynamic auto-resize", tech: "PreferenceKey" },
+      { name: "AppWindowCoordinator", tech: "Main (1020×720) + Settings (420×640)" },
+      { name: "FloatingHUDWindow", tech: "NSPanel (440pt / 340pt) + sizeThatFits" },
+      { name: "Carbon EventHotKeys", tech: "Global ⌘⇧H HUD & ⌘⇧P Pause" },
     ],
   },
 ];
@@ -45,9 +45,10 @@ const techStack = [
   "SwiftUI",
   "ScreenCaptureKit",
   "AVAudioEngine",
-  "WebSockets",
-  "Gemini Live API",
-  "CryptoKit",
+  "SFSpeechRecognizer",
+  "Gemini 3.8 Live",
+  "OpenAI Live",
+  "CryptoKit & Keychain",
 ];
 
 export default function Architecture() {
@@ -58,7 +59,7 @@ export default function Architecture() {
           index="03"
           label="Architecture"
           title="Engineered for native performance"
-          copy="A pure Swift 6 pipeline: zero-compromise audio capture, real-time WebSocket streaming, and an Apple-native interface."
+          copy="A pure Swift 6 runtime compiled directly via swiftc: owned PCM conversion, serialized session epochs, dual WebSocket engines, and shared AppKit + SwiftUI window coordination."
         />
 
         <div>

@@ -3,51 +3,51 @@ import SectionHead from "./SectionHead";
 const features = [
   {
     index: "01",
-    title: "24/7 live cloud streaming",
+    title: "Dual live WebSocket engines",
     description:
-      "Streams raw 16kHz PCM audio directly to Gemini Live via WebSockets. Sub-second answers flow token-by-token onto the HUD — no local transcription bottleneck.",
+      "Stream bi-directional audio and text over Gemini 3.8 Live (gemini-3.8-live & gemini-3.8-live-extended-thinking with a 2,048-token budget) or OpenAI Live (gpt-live-1.1 with automatic gpt-realtime-2.1 fallback).",
   },
   {
     index: "02",
-    title: "Mic + system audio capture",
+    title: "Mic + system audio mixing",
     description:
-      "Capture microphone audio, internal system audio (Zoom, Google Meet, YouTube), or both simultaneously. No virtual audio drivers — pure native ScreenCaptureKit.",
+      "Capture microphone input via AVAudioEngine, driverless system audio via ScreenCaptureKit, or real-time 1.0x mixed System + Mic with hardware route-change recovery and smooth RMS decay.",
   },
   {
     index: "03",
-    title: "Floating HUD",
+    title: "Main workspace + floating HUD",
     description:
-      "An always-on-top panel visible across all macOS spaces and full-screen apps. Dynamic auto-resizing, drag-anywhere placement, and ultra-compact pill mode.",
+      "Work in a standard resizable macOS main window (1020×720) with Live Session and 30-item Recent Answers, or toggle the optional non-activating Floating HUD (440pt full / 340pt pill).",
   },
   {
     index: "04",
-    title: "Dual intelligence engines",
+    title: "On-device STT + REST cascade",
     description:
-      "Primary: Gemini Live WebSocket for maximum speed. Fallback: Apple speech recognition with Gemini REST. Automatic failover keeps answers uninterrupted.",
+      "Switch to Local STT mode for on-device Apple SFSpeechRecognizer transcription with seamless 60s rollover, grammar + debounce question detection, and Gemini 3.8 REST failover (3.8-flash → flash-lite → pro).",
   },
   {
     index: "05",
-    title: "Secure authentication",
+    title: "PBKDF2 & Keychain account vault",
     description:
-      "Email and password login with PBKDF2 password hashing and macOS Keychain storage, plus Google OAuth 2.0 PKCE. Microphones and AI stay locked until authenticated.",
+      "Local accounts use PBKDF2-HMAC-SHA256 (600,000 iterations) or Google OAuth 2.0 PKCE. Per-account BYOK API keys stay isolated in Apple Keychain — capture stays locked until signed in and explicitly started.",
   },
   {
     index: "06",
-    title: "Ultra-lightweight",
+    title: "Compact Swift 6 bundle",
     description:
-      "Pure Swift 6 with AppKit and SwiftUI. A 2.3 MB binary using ~25 MB of RAM. Zero Electron, zero webviews — native performance that never slows your Mac.",
+      "Compiled directly via swiftc with AppKit and SwiftUI into a ~4.4 MB signed .app (1.7 MB .zip) with Hardened Runtime. Zero Electron, zero Chromium webviews, and zero .xcodeproj bloat.",
   },
   {
     index: "07",
-    title: "Productivity shortcuts",
+    title: "Global & native shortcuts",
     description:
-      "Global hotkeys (⌘⇧P to pause, ⌘⇧H to toggle the HUD), one-click copy of answers to the clipboard, and a session history drawer for past Q&As.",
+      "Carbon global hotkeys let you toggle the Floating HUD (⌘⇧H) or pause and resume capture (⌘⇧P) while focused in Zoom or Meet, paired with native ⌘1, ⌘,, ⌘M, and ⌘W window controls.",
   },
   {
     index: "08",
-    title: "In-panel settings",
+    title: "Dedicated Settings window",
     description:
-      "No detached popover windows. Click the gear icon and the HUD flips into a native settings card — API key, audio source, and engine in one place.",
+      "Open the standalone scrollable Settings window (420×640, ⌘,) to configure Gemini or OpenAI keys, models, audio sources, spoken output, and account controls cleanly outside the HUD.",
   },
 ];
 
@@ -58,8 +58,8 @@ export default function Features() {
         <SectionHead
           index="01"
           label="Features"
-          title="Never miss an answer"
-          copy="Built with native Apple frameworks and Google Gemini for the fastest, most lightweight assistant experience on macOS."
+          title="Native macOS craft, dual AI engines"
+          copy="Built with AppKit, SwiftUI, ScreenCaptureKit, Gemini 3.8, and OpenAI Live for low-latency audio monitoring without heavy cross-platform runtimes."
         />
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

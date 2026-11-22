@@ -1,6 +1,5 @@
 import Foundation
 import CryptoKit
-import Security
 import CommonCrypto
 
 public final class AuthStorage: @unchecked Sendable {
@@ -11,6 +10,7 @@ public final class AuthStorage: @unchecked Sendable {
     private let accountsKey = "mycluely_registered_accounts_v1"
     private let secureAccountsKey = "registered_accounts_v2"
     private let activeSessionKey = "mycluely_active_session_email_v1"
+    private let firebaseSessionKey = "firebase_auth_session_v1"
     private let googleClientIdKey = "mycluely_google_oauth_client_id"
     private var migrated = false
 
@@ -20,10 +20,8 @@ public final class AuthStorage: @unchecked Sendable {
     }
 
     public func generateSalt() throws -> String {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-            throw CredentialStorageError.unavailable
-        }
+        var rng = SystemRandomNumberGenerator()
+        let bytes = (0..<16).map { _ in UInt8.random(in: 0...255, using: &rng) }
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -116,24 +114,33 @@ public final class AuthStorage: @unchecked Sendable {
         try loadAccounts()[email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
     }
 
-    private func updateKey(email: String, apiKey: String, openAI: Bool) throws {
+    private func updateKey(email: String, apiKey: String, provider: AIProvider) throws {
         try queue.sync {
             var accounts = try loadAccountsInternal()
             let normalized = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard var account = accounts[normalized] else { throw AuthError.userNotFound }
             let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if openAI { account.openaiApiKey = trimmed } else { account.geminiApiKey = trimmed }
+            let normalizedValue = trimmed.isEmpty ? nil : trimmed
+            switch provider {
+            case .gemini: account.geminiApiKey = normalizedValue
+            case .openAI: account.openaiApiKey = normalizedValue
+            case .openRouter: account.openRouterApiKey = normalizedValue
+            }
             accounts[normalized] = account
             try writeVerified(secureAccountsKey, data: JSONEncoder().encode(accounts))
         }
     }
 
     public func updateGeminiApiKey(forEmail email: String, apiKey: String) throws {
-        try updateKey(email: email, apiKey: apiKey, openAI: false)
+        try updateKey(email: email, apiKey: apiKey, provider: .gemini)
     }
 
     public func updateOpenAIApiKey(forEmail email: String, apiKey: String) throws {
-        try updateKey(email: email, apiKey: apiKey, openAI: true)
+        try updateKey(email: email, apiKey: apiKey, provider: .openAI)
+    }
+
+    public func updateOpenRouterApiKey(forEmail email: String, apiKey: String) throws {
+        try updateKey(email: email, apiKey: apiKey, provider: .openRouter)
     }
 
     public func deleteAccount(email: String) throws {
@@ -165,12 +172,34 @@ public final class AuthStorage: @unchecked Sendable {
             // A non-identifying tombstone keeps sign-out effective if Keychain deletion fails.
             defaults.set(true, forKey: "mycluely_session_revoked")
             try credentials.remove("active_user_email")
+            try credentials.remove(firebaseSessionKey)
             defaults.removeObject(forKey: activeSessionKey)
         }
     }
 
+    public func saveFirebaseSession(_ session: FirebaseAuthSession) throws {
+        try queue.sync {
+            try migrateInternal()
+            let data = try JSONEncoder().encode(session)
+            try writeVerified(firebaseSessionKey, data: data)
+        }
+    }
+
+    public func getFirebaseSession() throws -> FirebaseAuthSession? {
+        try queue.sync {
+            try migrateInternal()
+            guard !defaults.bool(forKey: "mycluely_session_revoked") else { return nil }
+            guard let data = try credentials.read(firebaseSessionKey) else { return nil }
+            return try JSONDecoder().decode(FirebaseAuthSession.self, from: data)
+        }
+    }
+
     // OAuth client IDs are public application identifiers, not credentials.
-    public func getGoogleClientId() -> String { defaults.string(forKey: googleClientIdKey) ?? "" }
+    public func getGoogleClientId() -> String {
+        let saved = defaults.string(forKey: googleClientIdKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !saved.isEmpty { return saved }
+        return FirebaseConfig.loadDefault()?.clientId ?? ""
+    }
     public func saveGoogleClientId(_ clientId: String) {
         defaults.set(clientId.trimmingCharacters(in: .whitespacesAndNewlines), forKey: googleClientIdKey)
     }

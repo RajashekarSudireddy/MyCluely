@@ -26,7 +26,7 @@ mkdir -p "$CACHE_DIR"
 SWIFT_FILES=$(find Sources -name "*.swift")
 
 echo "📦 Compiling Swift sources..."
-swiftc -O -target "$(uname -m)-apple-macos14.0" \
+swiftc -O -warnings-as-errors -target "$(uname -m)-apple-macos14.0" \
     -Xfrontend -disable-sandbox \
     -module-cache-path "$CACHE_DIR" \
     -framework Foundation \
@@ -38,12 +38,25 @@ swiftc -O -target "$(uname -m)-apple-macos14.0" \
     -framework CoreMedia \
     -framework CryptoKit \
     -framework AuthenticationServices \
-    -framework Security \
     -o "$MACOS_DIR/$APP_NAME" \
     $SWIFT_FILES
 
 echo "📄 Copying Info.plist..."
 cp Resources/Info.plist "$APP_DIR/Contents/Info.plist"
+
+if [ -f "Resources/AppIcon.icns" ]; then
+    echo "🎨 Copying AppIcon.icns..."
+    cp Resources/AppIcon.icns "$RESOURCES_DIR/AppIcon.icns"
+fi
+
+if [ -f "Resources/GoogleService-Info.plist" ]; then
+    echo "🔥 Copying GoogleService-Info.plist..."
+    cp Resources/GoogleService-Info.plist "$RESOURCES_DIR/GoogleService-Info.plist"
+fi
+
+if [ -f "firebase.json" ]; then
+    cp firebase.json "$RESOURCES_DIR/firebase.json"
+fi
 
 echo "🧹 Stripping Finder metadata..."
 find "$APP_DIR" -name ".DS_Store" -delete 2>/dev/null || true

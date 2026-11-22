@@ -5,10 +5,10 @@ const eqHeights = [
 const hotBarIndex = 10;
 
 const metrics = [
-  { label: "Binary", value: "2.3 MB" },
-  { label: "Memory", value: "~25 MB" },
-  { label: "Latency", value: "<100ms" },
-  { label: "Uptime", value: "24/7" },
+  { label: "Signed .app", value: "~4.4 MB" },
+  { label: "Signed .zip", value: "1.7 MB" },
+  { label: "Audio Frame", value: "100ms" },
+  { label: "Electron", value: "Zero" },
 ];
 
 export default function Hero() {
@@ -18,21 +18,35 @@ export default function Hero() {
         <div className="hero-grid">
           {/* Intro */}
           <div>
-            <p className="kicker">Real-time AI speech assistant for macOS</p>
+            <p className="kicker">
+              Native Swift 6 workspace + floating HUD for macOS 14+
+            </p>
             <h1 className="type-display mt-4">
               Your AI ear for every conversation.
             </h1>
             <p className="lede mt-6">
-              An ultra-lightweight native macOS HUD that listens to meetings,
-              lectures, and podcasts — then streams instant answers the moment
-              a question is asked. Just 2.3 MB.
+              A resizable macOS workspace (1020×720), dedicated Settings window
+              (⌘,), and optional non-activating Floating HUD (⌘⇧H) that captures
+              mic and system audio, then streams answers via Gemini 3.8 Live,
+              OpenAI Live, or on-device Apple Speech.
             </p>
             <div className="flex flex-col sm:flex-row gap-3 mt-6">
-              <a href="#pricing" className="btn btn-primary">
+              <a href="#get-started" className="btn btn-primary">
                 <span className="flex items-center gap-2">
-                  Download for macOS
-                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 8l4 4m0 0l-4 4m4-4H3" />
+                  Build &amp; Run on macOS
+                  <svg
+                    className="w-4 h-4"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    aria-hidden="true"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M17 8l4 4m0 0l-4 4m4-4H3"
+                    />
                   </svg>
                 </span>
               </a>
@@ -46,14 +60,36 @@ export default function Hero() {
           <aside className="panel p-6" aria-label="MyCluely HUD preview">
             <div className="flex items-center justify-between mb-4">
               <div className="flex items-center gap-2">
-                <span className="flex items-center justify-center w-6 h-6 rounded-lg bg-accent">
-                  <span className="text-ink text-xs font-bold leading-none">M</span>
+                <span
+                  className="flex items-center justify-center w-6 h-6 rounded-lg bg-accent text-ink"
+                  aria-hidden="true"
+                >
+                  <svg
+                    className="w-3.5 h-3.5"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={2.4}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M5 13v-2" />
+                    <path d="M9 17V7" />
+                    <path d="M13 19V5" />
+                    <path d="M17 15V9" />
+                  </svg>
                 </span>
-                <span className="text-paper text-sm font-semibold">MyCluely</span>
+                <span className="text-paper text-sm font-semibold">
+                  MyCluely
+                </span>
+                <span className="label text-muted">440pt HUD</span>
               </div>
               <span className="flex items-center gap-2">
-                <span className="w-2 h-2 rounded-lg bg-accent" aria-hidden="true" />
-                <span className="label">Live</span>
+                <span
+                  className="w-2 h-2 rounded-lg bg-accent"
+                  aria-hidden="true"
+                />
+                <span className="label">Listening · ⌘⇧P</span>
               </span>
             </div>
 
@@ -62,7 +98,9 @@ export default function Hero() {
               {eqHeights.map((height, i) => (
                 <div
                   key={i}
-                  className={`eq-bar flex-1 ${i === hotBarIndex ? "eq-bar-hot" : ""}`}
+                  className={`eq-bar flex-1 ${
+                    i === hotBarIndex ? "eq-bar-hot" : ""
+                  }`}
                   style={{ height: `${height}%` }}
                 />
               ))}
@@ -70,20 +108,21 @@ export default function Hero() {
 
             {/* Transcript */}
             <div className="rounded-lg border border-hairline bg-coal p-3 mb-3">
-              <p className="label mb-1">Transcript</p>
+              <p className="label mb-1">Live Transcript · System + Mic</p>
               <p className="text-sm text-paper leading-relaxed">
-                &ldquo;…so what&apos;s the difference between TCP and UDP for
-                real-time audio streaming?&rdquo;
+                &ldquo;…can you explain how OAuth 2.0 PKCE protects native
+                desktop apps without a client secret?&rdquo;
               </p>
             </div>
 
             {/* Answer */}
             <div className="rounded-lg border border-hairline bg-coal p-3">
-              <p className="label mb-1">Answer</p>
+              <p className="label mb-1">Streaming Answer · gemini-3.8-live</p>
               <p className="text-sm text-muted leading-relaxed">
-                TCP guarantees delivery with retransmissions, adding latency.
-                UDP sends packets without waiting — ideal for real-time audio
-                where low latency beats perfect delivery.
+                PKCE generates a per-login cryptographic code verifier and sends
+                only its SHA-256 challenge during authorization, preventing
+                authorization-code interception without embedding a static
+                secret in the binary.
               </p>
             </div>
           </aside>

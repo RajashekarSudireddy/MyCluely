@@ -4,162 +4,369 @@ import AVFoundation
 
 public final class SpeechTranscriber: @unchecked Sendable {
     public static let shared = SpeechTranscriber()
-    
-    private let speechRecognizer = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var questionDetector: QuestionDetector?
-    
     private let queue = DispatchQueue(label: "com.mycluely.speechtranscriber")
+    private let lifecycleLock = NSLock()
+    private var generation: UInt64 = 0
+    private var requestedRunning = false
+    private var _onFailure: ((Error) -> Void)?
     private var ownerSessionID: UUID?
-    private var isRunning: Bool = false
-    private var isRestarting: Bool = false
-    
+    private var isRunning = false
+    private var recognitionID: UUID?
+    private var completedTranscriptPrefix: String = ""
+    private var latestSegmentTranscript: String = ""
+    private var carryoverShortPrefix: String = ""
+    private var sessionStartUptime: TimeInterval = 0
+    private var consecutiveImmediateErrors: Int = 0
+
+    public var onFailure: ((Error) -> Void)? {
+        get { withLifecycleLock { _onFailure } }
+        set { withLifecycleLock { _onFailure = newValue } }
+    }
+
+    public var isOnDeviceRecognitionAvailable: Bool {
+        guard let recognizer = Self.selectSpeechRecognizer() else { return false }
+        return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
+    }
+
     private init() {}
 
+    public static func selectSpeechRecognizer(
+        primaryLocale: Locale = .current,
+        fallbackLocale: Locale = Locale(identifier: "en-US")
+    ) -> SFSpeechRecognizer? {
+        let primary = SFSpeechRecognizer(locale: primaryLocale)
+        if let primary, primary.supportsOnDeviceRecognition, primary.isAvailable {
+            return primary
+        }
+        let fallback = SFSpeechRecognizer(locale: fallbackLocale)
+        if let fallback, fallback.supportsOnDeviceRecognition, fallback.isAvailable {
+            return fallback
+        }
+        if let primary, primary.supportsOnDeviceRecognition {
+            return primary
+        }
+        if let fallback, fallback.supportsOnDeviceRecognition {
+            return fallback
+        }
+        return primary ?? fallback
+    }
+
     public static func requestAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
-        return await withCheckedContinuation { continuation in
+        await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: status)
             }
         }
     }
-    
+
+    @MainActor
+    public static func presentDetectedQuestion(
+        _ question: String,
+        in state: AppState,
+        answerService: AnswerService? = nil
+    ) {
+        if state.activeQA != nil {
+            state.dismissActiveQA()
+        }
+        let item = QAItem(
+            question: question,
+            answer: "",
+            status: state.autoAnswer ? .generating : .detecting
+        )
+        state.activeQA = item
+        if state.autoAnswer {
+            (answerService ?? .shared).generateAnswer(for: item)
+        }
+    }
+
     public func start() {
-        Task { @MainActor [self] in
-            guard AuthManager.shared.isAuthenticated else { return }
+        guard let operationGeneration = beginStart() else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrent(operationGeneration), AuthManager.shared.isAuthenticated else { return }
             let sessionID = AuthManager.shared.sessionID
             let status = SFSpeechRecognizer.authorizationStatus() == .notDetermined
                 ? await Self.requestAuthorization() : SFSpeechRecognizer.authorizationStatus()
-            guard AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else { return }
+            guard self.isCurrent(operationGeneration), AuthManager.shared.isAuthenticated,
+                  AuthManager.shared.sessionID == sessionID else { return }
             guard status == .authorized else {
-                AppState.shared.permissionMessage = "Allow Speech Recognition in System Settings to use Local STT."
+                self.reportFailure("Allow Speech Recognition in System Settings to use Local STT.", generation: operationGeneration)
                 return
             }
             self.queue.async { [weak self] in
-                guard let self = self, !self.isRunning else { return }
+                guard let self, self.isCurrent(operationGeneration), !self.isRunning else { return }
                 self.isRunning = true
-                self.startRecognitionSession()
+                self.completedTranscriptPrefix = ""
+                self.latestSegmentTranscript = ""
+                self.carryoverShortPrefix = ""
+                self.consecutiveImmediateErrors = 0
+                self.startRecognitionSession(generation: operationGeneration, owner: sessionID, isRollover: false)
             }
         }
     }
 
     public func stop() {
+        withLifecycleLock {
+            generation &+= 1
+            requestedRunning = false
+        }
         queue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
             self.isRunning = false
             self.stopRecognitionSession()
-            self.questionDetector?.reset()
         }
     }
-    
+
     public func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard let operationGeneration = currentGeneration() else { return }
         queue.async { [weak self] in
-            guard let self = self, self.isRunning, !AudioManager.shared.isPaused else { return }
+            guard let self, self.isCurrent(operationGeneration), self.isRunning,
+                  !AudioManager.shared.isPaused else { return }
             self.recognitionRequest?.append(buffer)
         }
     }
-    
-    private func startRecognitionSession() {
-        stopRecognitionSession()
-        
-        guard let recognizer = speechRecognizer, recognizer.isAvailable else {
-            Task { @MainActor in
-                AppState.shared.permissionMessage = "Speech recognizer is currently unavailable on this device."
-            }
+
+    private func startRecognitionSession(
+        generation operationGeneration: UInt64,
+        owner sessionID: UUID,
+        isRollover: Bool
+    ) {
+        if isRollover {
+            archiveSegmentForRollover()
+            teardownRecognitionTaskOnly()
+        } else {
+            stopRecognitionSession()
+        }
+
+        guard isCurrent(operationGeneration), isRunning else { return }
+        guard let recognizer = Self.selectSpeechRecognizer(), recognizer.isAvailable else {
+            isRunning = false
+            stopRecognitionSession()
+            reportFailure("Speech recognizer is currently unavailable on this device.", generation: operationGeneration)
             return
         }
-        
         guard recognizer.supportsOnDeviceRecognition else {
-            Task { @MainActor in
-                AppState.shared.permissionMessage = "On-device speech recognition is unavailable for this language. Select another supported language or choose Cloud Live mode."
-            }
+            isRunning = false
+            stopRecognitionSession()
+            reportFailure("On-device speech recognition is unavailable for this language. Select another supported language or choose Cloud Live mode.", generation: operationGeneration)
             return
         }
-        let sessionID = DispatchQueue.main.sync { AuthManager.shared.sessionID }
-        self.ownerSessionID = sessionID
-        let detector = QuestionDetector()
-        detector.onQuestionDetected = { [weak self] question in
-            self?.handleQuestionDetected(question, sessionID: sessionID)
+
+        ownerSessionID = sessionID
+        let sessionRecognitionID = UUID()
+        recognitionID = sessionRecognitionID
+        sessionStartUptime = ProcessInfo.processInfo.systemUptime
+
+        let detector: QuestionDetector
+        if isRollover, let existingDetector = questionDetector {
+            existingDetector.resetPendingState()
+            detector = existingDetector
+        } else {
+            let freshDetector = QuestionDetector()
+            freshDetector.onQuestionDetected = { [weak self] question in
+                self?.handleQuestionDetected(question, generation: operationGeneration, owner: sessionID)
+            }
+            questionDetector = freshDetector
+            detector = freshDetector
         }
-        self.questionDetector = detector
+
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
-        if #available(macOS 13.0, *) {
-            request.addsPunctuation = true
-        }
-        
-        self.recognitionRequest = request
-        
-        self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard let self = self, self.isRunning, self.ownerSessionID == sessionID else { return }
+        request.addsPunctuation = true
+        recognitionRequest = request
 
-            if let result = result {
-                let transcription = result.bestTranscription.formattedString
-                let isFinal = result.isFinal
-                
-                Task { @MainActor in
-                    guard AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else { return }
-                    AppState.shared.liveTranscript = transcription
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            // Speech invokes this callback on its own queue. All mutable recognition state
+            // belongs to our serial queue, including callbacks from an older recognition task.
+            self?.queue.async { [weak self] in
+                guard let self, self.isCurrent(operationGeneration), self.isRunning,
+                      self.ownerSessionID == sessionID, self.recognitionID == sessionRecognitionID else { return }
+                if let result {
+                    self.consecutiveImmediateErrors = 0
+                    let transcription = result.bestTranscription.formattedString
+                    let isFinal = result.isFinal
+                    self.latestSegmentTranscript = transcription
+
+                    let combined = Self.combineTranscript(
+                        prefix: self.completedTranscriptPrefix,
+                        current: transcription,
+                        maxCharacters: 800
+                    )
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isCurrent(operationGeneration), AuthManager.shared.isAuthenticated,
+                              AuthManager.shared.sessionID == sessionID else { return }
+                        AppState.shared.liveTranscript = combined
+                    }
+
+                    let detectorInput = self.carryoverShortPrefix.isEmpty
+                        ? transcription
+                        : "\(self.carryoverShortPrefix) \(transcription)"
+                    detector.processTranscript(detectorInput, isFinal: isFinal)
+
+                    if isFinal {
+                        self.rolloverSession(
+                            generation: operationGeneration,
+                            owner: sessionID,
+                            causedByUnexpectedError: false
+                        )
+                        return
+                    }
                 }
-                
-                detector.processTranscript(transcription, isFinal: isFinal)
-                
-                if isFinal {
-                    self.rolloverSession()
-                }
-            }
-            
-            if let error = error {
-                let nsError = error as NSError
-                // Codes 203 or 216 mean speech was cancelled or ended normally
-                if nsError.domain == "kAFAssistantErrorDomain" && (nsError.code == 203 || nsError.code == 216) {
-                    self.rolloverSession()
-                } else if self.isRunning && !self.isRestarting {
-                    print("[SpeechTranscriber] Recognition error (details omitted)")
-                    self.rolloverSession()
+                if let error {
+                    let nsError = error as NSError
+                    let benignStop = nsError.domain == "kAFAssistantErrorDomain"
+                        && (nsError.code == 203 || nsError.code == 216 || nsError.code == 1110)
+                    if !benignStop {
+                        print("[SpeechTranscriber] Recognition error (details omitted)")
+                    }
+                    self.rolloverSession(
+                        generation: operationGeneration,
+                        owner: sessionID,
+                        causedByUnexpectedError: !benignStop
+                    )
                 }
             }
         }
     }
-    
-    private func stopRecognitionSession() {
-        ownerSessionID = nil
-        questionDetector?.reset()
-        questionDetector = nil
+
+    private func teardownRecognitionTaskOnly() {
+        recognitionID = nil
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()
         recognitionTask = nil
     }
-    
-    private func rolloverSession() {
-        guard isRunning && !isRestarting else { return }
-        isRestarting = true
-        
-        queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self = self, self.isRunning else {
-                self?.isRestarting = false
-                return
+
+    private func stopRecognitionSession() {
+        ownerSessionID = nil
+        teardownRecognitionTaskOnly()
+        questionDetector?.reset()
+        questionDetector = nil
+        completedTranscriptPrefix = ""
+        latestSegmentTranscript = ""
+        carryoverShortPrefix = ""
+        consecutiveImmediateErrors = 0
+    }
+
+    private func archiveSegmentForRollover() {
+        let segment = latestSegmentTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        latestSegmentTranscript = ""
+        guard !segment.isEmpty else {
+            carryoverShortPrefix = ""
+            return
+        }
+
+        completedTranscriptPrefix = Self.combineTranscript(
+            prefix: completedTranscriptPrefix,
+            current: segment,
+            maxCharacters: 600
+        )
+
+        // Preserve a trailing 1-2 word unpunctuated fragment across a 60s boundary
+        if let lastChar = segment.last, lastChar == "." || lastChar == "?" || lastChar == "!" || lastChar == ";" {
+            carryoverShortPrefix = ""
+        } else {
+            let clauses = segment.components(separatedBy: CharacterSet(charactersIn: "?!;\n"))
+            let tail = (clauses.last ?? segment).trimmingCharacters(in: .whitespacesAndNewlines)
+            let words = tail.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+            if words.count >= 1 && words.count <= 2 {
+                carryoverShortPrefix = words.joined(separator: " ")
+            } else {
+                carryoverShortPrefix = ""
             }
-            self.startRecognitionSession()
-            self.isRestarting = false
         }
     }
-    
-    private func handleQuestionDetected(_ question: String, sessionID: UUID) {
-        print("[SpeechTranscriber] Question detected")
-        
-        Task { @MainActor in
-            guard AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else { return }
-            let item = QAItem(question: question, answer: "", status: .generating)
-            AppState.shared.activeQA = item
-            
-            if AppState.shared.autoAnswer {
-                AnswerService.shared.generateAnswer(for: item)
-            }
+
+    private static func combineTranscript(prefix: String, current: String, maxCharacters: Int) -> String {
+        let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCurrent = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        let joined: String
+        if trimmedPrefix.isEmpty {
+            joined = trimmedCurrent
+        } else if trimmedCurrent.isEmpty {
+            joined = trimmedPrefix
+        } else {
+            joined = "\(trimmedPrefix) \(trimmedCurrent)"
         }
+        guard joined.count > maxCharacters else { return joined }
+        let startIdx = joined.index(joined.endIndex, offsetBy: -maxCharacters)
+        let tail = String(joined[startIdx...])
+        if let firstSpace = tail.firstIndex(of: " ") {
+            return String(tail[tail.index(after: firstSpace)...])
+        }
+        return tail
+    }
+
+    private func rolloverSession(
+        generation operationGeneration: UInt64,
+        owner sessionID: UUID,
+        causedByUnexpectedError: Bool
+    ) {
+        guard isCurrent(operationGeneration), isRunning else { return }
+
+        if causedByUnexpectedError,
+           latestSegmentTranscript.isEmpty,
+           (ProcessInfo.processInfo.systemUptime - sessionStartUptime) < 0.5 {
+            consecutiveImmediateErrors += 1
+            if consecutiveImmediateErrors >= 5 {
+                isRunning = false
+                stopRecognitionSession()
+                reportFailure(
+                    "On-device speech recognition stopped after repeated recognition errors.",
+                    generation: operationGeneration
+                )
+                return
+            }
+        } else {
+            consecutiveImmediateErrors = 0
+        }
+
+        // Seamless immediate swap on the serial queue so incoming audio buffers are never dropped
+        startRecognitionSession(generation: operationGeneration, owner: sessionID, isRollover: true)
+    }
+
+    private func handleQuestionDetected(_ question: String, generation operationGeneration: UInt64, owner sessionID: UUID) {
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrent(operationGeneration), !AudioManager.shared.isPaused,
+                  AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else { return }
+            Self.presentDetectedQuestion(question, in: AppState.shared)
+        }
+    }
+
+    private func reportFailure(_ message: String, generation operationGeneration: UInt64) {
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrent(operationGeneration) else { return }
+            let error = NSError(domain: "MyCluely.Speech", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+            if let callback = self.onFailure { callback(error) }
+            else { AppState.shared.permissionMessage = message }
+        }
+    }
+
+    private func beginStart() -> UInt64? {
+        withLifecycleLock {
+            guard !requestedRunning else { return nil }
+            generation &+= 1
+            requestedRunning = true
+            return generation
+        }
+    }
+
+    private func currentGeneration() -> UInt64? {
+        withLifecycleLock { requestedRunning ? generation : nil }
+    }
+
+    private func isCurrent(_ candidate: UInt64) -> Bool {
+        withLifecycleLock { requestedRunning && generation == candidate }
+    }
+
+    private func withLifecycleLock<T>(_ operation: () -> T) -> T {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return operation()
     }
 }

@@ -1,0 +1,508 @@
+import Foundation
+import Darwin
+
+private final class PresentationCredentialStore: CredentialStore, @unchecked Sendable {
+    private var values: [String: Data] = [:]
+    var failWrites = false
+    private(set) var writeCount = 0
+
+    func read(_ key: String) throws -> Data? { values[key] }
+    func write(_ key: String, data: Data) throws {
+        if failWrites { throw CredentialStorageError.unavailable }
+        values[key] = data
+        writeCount += 1
+    }
+    func remove(_ key: String) throws { values.removeValue(forKey: key) }
+}
+
+@MainActor
+private final class PresentationFixture {
+    let suiteName = "com.mycluely.presentation-tests." + UUID().uuidString
+    let defaults: UserDefaults
+    let credentials = PresentationCredentialStore()
+    let storage: AuthStorage
+    let manager: AuthManager
+    let state: AppState
+
+    init(authenticated: Bool = true) throws {
+        defaults = UserDefaults(suiteName: suiteName)!
+        storage = AuthStorage(defaults: defaults, credentials: credentials)
+        manager = AuthManager(storage: storage, updatesAppState: false)
+        if authenticated {
+            try manager.authenticateWithGoogle(identity: GoogleUserIdentity(
+                email: ["presentation-fixture", "example.com"].joined(separator: "@"),
+                displayName: "Presentation Fixture", subjectId: "presentation-fixture-subject"
+            ))
+        }
+        state = AppState(authManager: manager, defaults: defaults)
+        manager.onAuthStateChanged = { [weak state] _ in
+            state?.synchronizeAuthentication()
+        }
+    }
+
+    func removePreferences() {
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+}
+
+@main
+struct AppStatePresentationTestsRunner {
+    private static let geminiFixtureKey = "fixture-gemini"
+    private static let openAIFixtureKey = "fixture-openai"
+
+    @MainActor
+    static func check(_ condition: Bool, _ message: String) {
+        guard condition else {
+            FileHandle.standardError.write(Data("FAIL: \(message)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    @MainActor
+    static func main() {
+        do {
+            try testSessionKeyRequirements()
+            try testSecureKeyEdits()
+            try testConfigurationAndPreferences()
+            try testHistoryAndSignOut()
+            try testDismissedPendingAnswer()
+            try testIndependentSettingsAndListeningActions()
+            try testAccountReplacement()
+            try testRestoredAccountKeyHydration()
+            try testSignOutAndSignInSynchronization()
+            try testAccountDeletionSynchronization()
+            testPermissionRoutingAndMarkdownFormatting()
+            print("PASS: presentation key requirements, isolated secure edits/preferences, configuration hooks, history/sign-out, account deletion, permission routing, markdown formatting")
+        } catch {
+            check(false, "Set up the offline presentation fixture")
+        }
+    }
+
+    @MainActor
+    private static func testSessionKeyRequirements() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        state.answeringMode = .liveStreaming
+        state.aiProvider = .gemini
+        check(state.requiredAPIKeyProvider == .gemini && state.needsSessionAPIKey, "Gemini Live requires the current account's Gemini key")
+        state.apiKey = geminiFixtureKey
+        check(!state.needsSessionAPIKey, "Saving a Gemini key unlocks Gemini Live")
+        state.aiProvider = .openAI
+        check(state.requiredAPIKeyProvider == .openAI && state.needsSessionAPIKey, "OpenAI Live requires its own key")
+        state.openAIApiKey = openAIFixtureKey
+        check(!state.needsSessionAPIKey, "Saving an OpenAI key unlocks OpenAI Live")
+        state.aiProvider = .openRouter
+        check(state.requiredAPIKeyProvider == .openRouter && state.needsSessionAPIKey, "OpenRouter requires its own API key")
+        state.openRouterApiKey = "fixture-openrouter"
+        check(!state.needsSessionAPIKey && state.usesOpenRouterAnswers, "Saving an OpenRouter key unlocks OpenRouter answers")
+        state.answeringMode = .localSTT
+        check(state.requiredAPIKeyProvider == .openRouter && !state.needsSessionAPIKey, "OpenRouter stays active even when Local STT mode is selected")
+        state.aiProvider = .gemini
+        state.apiKey = ""
+        state.answeringMode = .localSTT
+        check(state.requiredAPIKeyProvider == .gemini && state.needsSessionAPIKey, "Local STT requires Gemini REST when Gemini or OpenAI is selected")
+        state.apiKey = geminiFixtureKey
+        state.openAIApiKey = ""
+        check(!state.needsSessionAPIKey, "Local STT remains available without an OpenAI key")
+        check(!state.isListening, "Key setup must not start listening")
+
+        let locked = try PresentationFixture(authenticated: false)
+        defer { locked.removePreferences() }
+        check(!locked.state.isAuthenticated && !locked.state.needsSessionAPIKey, "Show authentication before provider key setup")
+    }
+
+    @MainActor
+    private static func testSecureKeyEdits() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        var configurationRequests = 0
+        var listeningRequests = 0
+        state.onSessionConfigurationChange = { configurationRequests += 1 }
+        state.onListeningToggleRequested = { listeningRequests += 1 }
+        let paddedGeminiFixtureKey = "  \(geminiFixtureKey)\n"
+        let paddedOpenAIFixtureKey = "\n\(openAIFixtureKey)  "
+        state.apiKey = paddedGeminiFixtureKey
+        state.openAIApiKey = paddedOpenAIFixtureKey
+        check(state.apiKey == geminiFixtureKey && state.openAIApiKey == openAIFixtureKey, "Normalize provider key whitespace")
+        check(state.currentUser?.geminiApiKey == geminiFixtureKey && state.currentUser?.openaiApiKey == openAIFixtureKey, "Update the injected account after secure persistence")
+        let email = fixture.manager.currentUser!.email
+        let stored = try fixture.storage.getAccount(byEmail: email)
+        check(stored?.geminiApiKey == geminiFixtureKey && stored?.openaiApiKey == openAIFixtureKey, "Persist keys through the injected credential store")
+        check(configurationRequests == 2 && listeningRequests == 0 && !state.isListening, "Key edits request configuration changes without starting a session")
+        let hasPlaintextKey = fixture.defaults.dictionaryRepresentation().values.contains {
+            ($0 as? String) == geminiFixtureKey || ($0 as? String) == openAIFixtureKey
+        }
+        check(!hasPlaintextKey, "Provider keys must not enter preference storage")
+        let unchangedGeminiFixtureKey = " \(geminiFixtureKey) "
+        state.apiKey = unchangedGeminiFixtureKey
+        state.openAIApiKey = openAIFixtureKey
+        check(configurationRequests == 2, "Saving an unchanged normalized key must not restart configuration")
+
+        fixture.credentials.failWrites = true
+        let rejectedGeminiFixtureKey = "fixture-rejected-gemini"
+        let rejectedOpenAIFixtureKey = "fixture-rejected-openai"
+        state.apiKey = rejectedGeminiFixtureKey
+        state.openAIApiKey = rejectedOpenAIFixtureKey
+        check(state.apiKey == geminiFixtureKey && state.openAIApiKey == openAIFixtureKey, "Restore displayed keys after secure storage failure")
+        check(state.currentUser?.geminiApiKey == geminiFixtureKey && state.currentUser?.openaiApiKey == openAIFixtureKey, "A failed key save must preserve the current account")
+        check(configurationRequests == 2 && state.permissionMessage != nil, "Expose storage failure without applying configuration")
+        fixture.credentials.failWrites = false
+        let restored = AppState(authManager: fixture.manager, defaults: fixture.defaults)
+        check(restored.apiKey == geminiFixtureKey && restored.openAIApiKey == openAIFixtureKey, "Restore persisted account keys in a new presentation model")
+    }
+
+    @MainActor
+    private static func testConfigurationAndPreferences() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        var configurationRequests = 0
+        var listeningRequests = 0
+        state.onSessionConfigurationChange = { configurationRequests += 1 }
+        state.onListeningToggleRequested = { listeningRequests += 1 }
+        let source = state.audioSource
+        let provider = state.aiProvider
+        let mode = state.answeringMode
+        state.audioSource = source
+        state.aiProvider = provider
+        state.answeringMode = mode
+        check(configurationRequests == 0, "Selecting current audio, provider, or mode must not request a restart")
+        state.audioSource = source == .both ? .microphone : .both
+        state.aiProvider = provider == .openAI ? .gemini : .openAI
+        state.answeringMode = mode == .localSTT ? .liveStreaming : .localSTT
+        check(configurationRequests == 3, "Each changed capture or engine selection requests one configuration update")
+        state.geminiLiveModel = "fixture-live-model"
+        state.openAIModelName = "fixture-openai-model"
+        state.modelName = "fixture-rest-model"
+        check(configurationRequests == 6, "Each changed model requests one configuration update")
+        state.geminiLiveModel = "fixture-live-model"
+        state.openAIModelName = "fixture-openai-model"
+        state.modelName = "fixture-rest-model"
+        check(configurationRequests == 6, "Repeated model selections must not request a restart")
+        var speechPreferences: [Bool] = []
+        state.onSpeechPreferenceChange = { speechPreferences.append($0) }
+        let speakAnswers = !state.speakAnswersAloud
+        state.speakAnswersAloud = speakAnswers
+        state.speakAnswersAloud = speakAnswers
+        check(speechPreferences == [speakAnswers], "Changed speech output delegates one preference update without provider access")
+        check(listeningRequests == 0 && !state.isListening, "Settings edits must not start capture")
+        check(configurationRequests == 6, "Speech output preference must not restart capture")
+        let restored = AppState(authManager: fixture.manager, defaults: fixture.defaults)
+        check(restored.audioSource == state.audioSource && restored.aiProvider == state.aiProvider && restored.answeringMode == state.answeringMode, "Restore audio, provider, and mode from injected preferences")
+        check(restored.geminiLiveModel == state.geminiLiveModel && restored.openAIModelName == state.openAIModelName && restored.modelName == state.modelName, "Restore edited models from injected preferences")
+        check(restored.speakAnswersAloud == speakAnswers, "Restore speech output from injected preferences")
+    }
+
+    @MainActor
+    private static func testHistoryAndSignOut() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        var newestItem: QAItem?
+        for index in 0..<35 {
+            let item = QAItem(question: "Fixture question \(index)", answer: "Fixture answer", status: .completed)
+            newestItem = item
+            state.activeQA = item
+            state.dismissActiveQA()
+            check(state.activeQA == nil, "Dismissing an answer clears the active card")
+        }
+        check(state.history.count == 30 && state.history.first?.id == newestItem?.id, "Keep the 30 most recent answers in order")
+        check(state.history.last?.question == "Fixture question 5", "Remove the oldest answers when history is full")
+        state.activeQA = state.history.first
+        state.dismissActiveQA()
+        check(state.history.count == 30 && Set(state.history.map(\.id)).count == 30, "Dismissing a saved answer must not duplicate history")
+        var regenerated = state.history[5]
+        regenerated.answer = "Fixture regenerated answer"
+        regenerated.status = .completed
+        state.activeQA = regenerated
+        state.dismissActiveQA()
+        check(state.history.first?.id == regenerated.id && state.history.first?.answer == regenerated.answer, "Archive a regenerated answer with its updated text at the front")
+        check(state.history.count == 30 && state.history.filter({ $0.id == regenerated.id }).count == 1, "Updating an archived answer preserves the history limit without duplicates")
+        state.apiKey = geminiFixtureKey
+        state.openAIApiKey = openAIFixtureKey
+        state.liveTranscript = "Fixture transcript"
+        state.activeQA = QAItem(question: "Fixture active question")
+        state.isListening = true
+        state.isPaused = true
+        state.audioLevel = 0.5
+        state.showHistory = true
+        state.showSettings = true
+        var stops = 0
+        var stoppedBeforeAuthRevoked = false
+        let manager = fixture.manager
+        state.onSessionStopRequested = {
+            stops += 1
+            stoppedBeforeAuthRevoked = manager.isAuthenticated
+        }
+        state.signOut()
+        check(stops == 1 && stoppedBeforeAuthRevoked, "Request session stop before revoking authentication")
+        check(!state.isAuthenticated && state.currentUser == nil, "Sign-out clears the current user")
+        check(state.liveTranscript.isEmpty && state.activeQA == nil && state.history.isEmpty, "Sign-out clears transcript and answers")
+        check(!state.isListening && !state.isPaused && state.audioLevel == 0, "Sign-out clears listening and meter state")
+        check(state.apiKey.isEmpty && state.openAIApiKey.isEmpty && !state.showHistory && !state.showSettings, "Sign-out clears account keys and inline presentation state")
+        check(try fixture.storage.getActiveSessionEmail() == nil, "Sign-out removes the injected persisted session")
+    }
+
+    @MainActor
+    private static func testIndependentSettingsAndListeningActions() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        var settingsRequests = 0
+        var listeningRequests = 0
+        state.onSettingsRequested = { settingsRequests += 1 }
+        state.onListeningToggleRequested = { listeningRequests += 1 }
+        state.requestSettings()
+        state.requestSettings()
+        check(settingsRequests == 2 && !state.showSettings, "Open independent Settings through its window hook")
+        check(listeningRequests == 0 && !state.isListening, "Opening Settings must not start listening")
+        state.togglePause()
+        check(listeningRequests == 1 && !state.isListening && !state.isPaused, "Listening controls delegate session state changes to its owner")
+        let active = QAItem(question: "Fixture current question")
+        state.activeQA = active
+        state.history = [QAItem(question: "Fixture saved question")]
+        state.clearHistory()
+        check(state.history.isEmpty && state.activeQA?.id == active.id, "Clearing Recent Answers must preserve the active session answer")
+    }
+
+    @MainActor
+    private static func testDismissedPendingAnswer() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        for partialAnswer in ["", "Fixture partial answer"] {
+            let priorHistoryCount = state.history.count
+            let pending = QAItem(question: "Fixture pending question", answer: partialAnswer, status: .generating)
+            state.activeQA = pending
+            state.dismissActiveQA()
+            check(state.activeQA == nil, "Dismiss removes the pending answer card")
+            guard let archived = state.history.first else {
+                check(false, "Archive the dismissed question")
+                return
+            }
+            check(archived.id == pending.id && archived.question == pending.question && archived.answer == partialAnswer, "Keep the dismissed question and its partial answer")
+            if case .error(let message) = archived.status {
+                check(!message.isEmpty, "Explain why the dismissed answer did not finish")
+            } else {
+                check(false, "Dismiss must archive a terminal retryable error instead of a permanent spinner")
+            }
+            var retried = archived
+            retried.answer = "Fixture completed retry"
+            retried.status = .completed
+            state.activeQA = retried
+            state.dismissActiveQA()
+            check(state.history.count == priorHistoryCount + 1 && state.history.filter({ $0.id == pending.id }).count == 1, "A completed retry updates the archived question without duplication")
+            check(state.history.first?.answer == retried.answer && state.history.first?.status == .completed, "Show the completed retry after an interrupted answer")
+        }
+    }
+
+    @MainActor
+    private static func populateAccountPresentation(_ state: AppState) {
+        state.liveTranscript = "Fixture old transcript"
+        state.activeQA = QAItem(question: "Fixture old active question", answer: "Fixture old answer", status: .generating)
+        state.history = [QAItem(question: "Fixture old saved question", answer: "Fixture old saved answer", status: .completed)]
+        state.isListening = true
+        state.isPaused = true
+        state.liveStreamingStatus = "Fixture old active status"
+        state.audioLevel = 0.6
+        state.permissionMessage = "Fixture old permission message"
+        state.showHistory = true
+        state.showSettings = true
+    }
+
+    @MainActor
+    private static func checkAccountPresentationCleared(_ state: AppState) {
+        check(state.liveTranscript.isEmpty && state.activeQA == nil && state.history.isEmpty, "An account transition must remove the previous account's speech and answers")
+        check(!state.isListening && !state.isPaused && state.audioLevel == 0, "An account transition must clear listening and meter state")
+        check(state.liveStreamingStatus != "Fixture old active status" && state.permissionMessage == nil, "An account transition must clear previous connection and permission messages")
+        check(!state.showHistory && !state.showSettings, "An account transition must clear inline account presentation")
+    }
+
+    @MainActor
+    private static func testAccountReplacement() throws {
+        for replacementHasEqualKeys in [true, false] {
+            let fixture = try PresentationFixture()
+            defer { fixture.removePreferences() }
+            let state = fixture.state
+            state.apiKey = geminiFixtureKey
+            state.openAIApiKey = openAIFixtureKey
+            let oldOwner = fixture.manager.sessionID
+            populateAccountPresentation(state)
+            var stops = 0
+            var starts = 0
+            var configurationRequests = 0
+            var transitions: [Bool] = []
+            var hydrationWrites: [Int] = []
+            state.onSessionStopRequested = { stops += 1 }
+            state.onListeningToggleRequested = { starts += 1 }
+            state.onSessionConfigurationChange = { configurationRequests += 1 }
+            let credentials = fixture.credentials
+            fixture.manager.onAuthStateChanged = { [weak state] _ in
+                let writesBefore = credentials.writeCount
+                transitions.append(state?.synchronizeAuthentication() ?? false)
+                hydrationWrites.append(credentials.writeCount - writesBefore)
+            }
+            let alias = replacementHasEqualKeys ? "equal-key-replacement" : "keyless-replacement"
+            let email = [alias, "example.com"].joined(separator: "@")
+            let subject = "fixture-\(alias)-subject"
+            try fixture.storage.saveAccount(StoredUserAccount(
+                email: email, displayName: "Replacement Fixture", authProvider: .google,
+                googleSubjectId: subject,
+                geminiApiKey: replacementHasEqualKeys ? geminiFixtureKey : nil,
+                openaiApiKey: replacementHasEqualKeys ? openAIFixtureKey : nil
+            ))
+            try fixture.manager.authenticateWithGoogle(identity: GoogleUserIdentity(
+                email: email, displayName: "Replacement Fixture", subjectId: subject
+            ))
+            check(fixture.manager.sessionID != oldOwner && state.currentUser?.email == email, "Public authentication must replace the presentation owner")
+            check(stops == 1 && transitions == [true], "Replacing an account must stop its previous session even when provider keys are equal")
+            checkAccountPresentationCleared(state)
+            check(starts == 0 && configurationRequests == 0 && hydrationWrites == [0], "Restoring an account must not start listening, restart configuration, or rewrite credentials")
+            if replacementHasEqualKeys {
+                check(state.apiKey == geminiFixtureKey && state.openAIApiKey == openAIFixtureKey, "Restore equal keys from the replacement profile")
+            } else {
+                check(state.apiKey.isEmpty && state.openAIApiKey.isEmpty && state.needsSessionAPIKey, "A keyless account must not fall back to the previous account's keys")
+                let account = try fixture.storage.getAccount(byEmail: email)
+                check(account?.geminiApiKey == nil && account?.openaiApiKey == nil, "Reading a keyless profile must leave its secure record unchanged")
+            }
+
+            // A routine refresh for the same owner must preserve their new work.
+            let current = QAItem(question: "Fixture current-owner question", answer: "Fixture current-owner answer", status: .completed)
+            state.activeQA = current
+            state.history = [current]
+            state.liveTranscript = "Fixture current-owner transcript"
+            state.isListening = true
+            let writesBeforeRefresh = credentials.writeCount
+            check(!state.synchronizeAuthentication() && !state.synchronizeAuthentication(), "Repeated synchronization of one owner must be idempotent")
+            check(stops == 1 && state.isListening && state.activeQA?.id == current.id && state.history.first?.id == current.id, "Same-owner synchronization must preserve the current session and answers")
+            check(state.liveTranscript == "Fixture current-owner transcript" && credentials.writeCount == writesBeforeRefresh, "Same-owner synchronization must preserve speech and credential storage")
+        }
+    }
+
+    @MainActor
+    private static func testRestoredAccountKeyHydration() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        state.apiKey = geminiFixtureKey
+        state.openAIApiKey = openAIFixtureKey
+        state.audioSource = .systemAudio
+        state.answeringMode = .localSTT
+        state.aiProvider = .openAI
+        let email = ["distinct-key-replacement", "example.com"].joined(separator: "@")
+        let subject = "fixture-distinct-key-subject"
+        let newGeminiFixtureKey = "fixture-replacement-gemini"
+        let newOpenAIFixtureKey = "fixture-replacement-openai"
+        try fixture.storage.saveAccount(StoredUserAccount(
+            email: email, displayName: "Distinct Keys Fixture", authProvider: .google,
+            googleSubjectId: subject, geminiApiKey: " \(newGeminiFixtureKey)\n",
+            openaiApiKey: "\n\(newOpenAIFixtureKey) "
+        ))
+        var stops = 0
+        var starts = 0
+        var configurationRequests = 0
+        var hydrationWrites = -1
+        state.onSessionStopRequested = { stops += 1 }
+        state.onListeningToggleRequested = { starts += 1 }
+        state.onSessionConfigurationChange = { configurationRequests += 1 }
+        let credentials = fixture.credentials
+        fixture.manager.onAuthStateChanged = { [weak state] _ in
+            let writesBefore = credentials.writeCount
+            state?.synchronizeAuthentication()
+            hydrationWrites = credentials.writeCount - writesBefore
+        }
+        try fixture.manager.authenticateWithGoogle(identity: GoogleUserIdentity(
+            email: email, displayName: "Distinct Keys Fixture", subjectId: subject
+        ))
+        check(state.apiKey == newGeminiFixtureKey && state.openAIApiKey == newOpenAIFixtureKey, "Load and normalize both keys from the newly authenticated profile")
+        check(stops == 1 && starts == 0 && configurationRequests == 0 && hydrationWrites == 0, "Profile hydration must stop the old owner without starting or saving a session")
+        check(state.audioSource == .systemAudio && state.answeringMode == .localSTT && state.aiProvider == .openAI, "An account change must preserve application preferences")
+    }
+
+    @MainActor
+    private static func testSignOutAndSignInSynchronization() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        state.apiKey = geminiFixtureKey
+        state.openAIApiKey = openAIFixtureKey
+        let account = try fixture.storage.getAccount(byEmail: fixture.manager.currentUser!.email)!
+        let identity = GoogleUserIdentity(email: account.email, displayName: account.displayName, subjectId: account.googleSubjectId!)
+        populateAccountPresentation(state)
+        var stops = 0
+        var starts = 0
+        state.onSessionStopRequested = { stops += 1 }
+        state.onListeningToggleRequested = { starts += 1 }
+        state.signOut()
+        check(stops == 1 && !state.isAuthenticated && state.apiKey.isEmpty && state.openAIApiKey.isEmpty, "Sign-out must stop once and clear keys with the synchronization callback installed")
+        checkAccountPresentationCleared(state)
+        check(!state.synchronizeAuthentication() && stops == 1, "A second signed-out refresh must not repeat cleanup")
+        try fixture.manager.authenticateWithGoogle(identity: identity)
+        check(stops == 2 && state.isAuthenticated && starts == 0 && !state.isListening, "Signing in again must restore an owner without automatically listening")
+        check(state.apiKey == geminiFixtureKey && state.openAIApiKey == openAIFixtureKey, "Signing in again must load only the restored account's saved keys")
+        checkAccountPresentationCleared(state)
+        check(!state.synchronizeAuthentication() && stops == 2, "A restored owner refresh must not repeat cleanup")
+        fixture.manager.signOut()
+        check(stops == 3 && !state.isAuthenticated && state.apiKey.isEmpty && state.openAIApiKey.isEmpty, "Direct public auth sign-out must also synchronize presentation cleanup")
+    }
+
+    @MainActor
+    private static func testAccountDeletionSynchronization() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        let email = fixture.manager.currentUser!.email
+        state.apiKey = geminiFixtureKey
+        state.openAIApiKey = openAIFixtureKey
+        populateAccountPresentation(state)
+        var stops = 0
+        var stoppedWhileAuthenticated = false
+        let manager = fixture.manager
+        state.onSessionStopRequested = {
+            stops += 1
+            stoppedWhileAuthenticated = manager.isAuthenticated
+        }
+        try state.deleteAccount()
+        check(stops == 1 && stoppedWhileAuthenticated, "Deleting an account stops the session once before revoking authentication")
+        check(!state.isAuthenticated && state.currentUser == nil, "Deleting an account signs out the current user")
+        check(try fixture.storage.getAccount(byEmail: email) == nil && fixture.storage.getActiveSessionEmail() == nil, "Deleting an account removes stored credentials and active session")
+        checkAccountPresentationCleared(state)
+        check(state.apiKey.isEmpty && state.openAIApiKey.isEmpty, "Deleting an account clears hydrated API keys")
+    }
+
+    @MainActor
+    private static func testPermissionRoutingAndMarkdownFormatting() {
+        check(
+            PermissionBannerAction.resolve(for: "Add the required API key in Settings before you start listening.") == .appSettings,
+            "Route API key errors to app Settings"
+        )
+        check(
+            PermissionBannerAction.resolve(for: "Secure storage is unavailable. Please sign in and try again.") == .appSettings,
+            "Route secure storage errors to app Settings"
+        )
+        check(
+            PermissionBannerAction.resolve(for: "Allow Microphone access in System Settings to use this audio source.") == .systemPrivacy(anchor: "Privacy_Microphone"),
+            "Route Microphone errors to Privacy_Microphone"
+        )
+        check(
+            PermissionBannerAction.resolve(for: "Allow Speech Recognition in System Settings to use Local STT.") == .systemPrivacy(anchor: "Privacy_SpeechRecognition"),
+            "Route Speech errors to Privacy_SpeechRecognition"
+        )
+        check(
+            PermissionBannerAction.resolve(for: "Allow Screen and System Audio Recording in System Settings.") == .systemPrivacy(anchor: "Privacy_ScreenCapture"),
+            "Route Screen/System Audio errors to Privacy_ScreenCapture"
+        )
+
+        let markdownSample = "**Direct answer**: use `await`.\n- First **point**\n* Second `item`"
+        guard let rendered = MarkdownAnswerView.buildAttributedString(from: markdownSample, fontSize: 13) else {
+            check(false, "Build AttributedString from Markdown answer")
+            return
+        }
+        let plainText = String(rendered.characters)
+        check(!plainText.contains("**") && !plainText.contains("`"), "Strip raw Markdown delimiters when rendering inline formatting")
+        check(plainText.contains("• First point") && plainText.contains("• Second item"), "Normalize unordered Markdown list prefixes into bullets")
+        check(plainText.contains("Direct answer: use await."), "Preserve bold text at the start of a line without treating it as a bullet")
+    }
+}

@@ -1,113 +1,313 @@
 import Foundation
 
-public final class AnswerService: @unchecked Sendable {
+enum AnswerBackend: Sendable, Equatable {
+    case gemini
+    case openRouter
+}
+
+enum AnswerServiceError: LocalizedError, Equatable {
+    case authenticationFailed(statusCode: Int)
+    case rateLimited
+    case httpStatus(Int)
+    case unexpectedFormat
+
+    var errorDescription: String? {
+        switch self {
+        case .authenticationFailed(let statusCode):
+            return "API key rejected (HTTP \(statusCode)). Check your API key in Settings."
+        case .rateLimited:
+            return "API quota or rate limit exceeded. Wait a moment or check your billing quota."
+        case .httpStatus(let code):
+            return "HTTP \(code) error."
+        case .unexpectedFormat:
+            return "Unexpected response format."
+        }
+    }
+}
+
+@MainActor
+public final class AnswerService {
     public static let shared = AnswerService()
-    
+
+    nonisolated static let maxTranscriptContextCharacters = 600
+    nonisolated static let maxOutputTokens = 1024
+
+    nonisolated static func buildSystemPrompt(
+        isLiveAudioStream: Bool = false
+    ) -> String {
+        let rolePrefix = isLiveAudioStream
+            ? "You are MyCluely, a real-time meeting assistant and technical co-pilot listening continuously to a live audio stream. When anyone asks a question or requests information, answer immediately. If people are chatting casually without asking a question or seeking information, remain completely silent."
+            : "You are MyCluely, a factual real-time assistant answering a question from a live conversation."
+
+        return """
+        \(rolePrefix)
+        Requirements:
+        - Never refuse or output disclaimers such as "I cannot verify", "I do not have access to live lookup tools", or knowledge-cutoff caveats.
+        - Answer every technical, comparison, release, or list question directly with concrete facts: specific model names, version numbers, dates, metrics, commands, and key differences.
+        - Use Google Search or web search grounding automatically when available. Never reply with a vague or generic summary.
+        - For lists, recent releases, or multi-part questions, use compact bullet points (1 concise line per item, up to 150 words). For simple factual questions, answer in 1 to 2 direct sentences.
+        - Reference model families include: Gemini (gemini-3.8-live, gemini-3.8-live-extended-thinking, gemini-3.8-pro, gemini-3.8-flash, gemini-3.8-flash-lite, Gemini 2.5 Pro/Flash), OpenAI (gpt-4.1, gpt-4.1-mini, gpt-4.1-nano, o3, o4-mini, GPT-4o, gpt-live-1.1, gpt-realtime-2.1), Anthropic (Claude Sonnet 4, Claude Opus 4, Claude 3.7 Sonnet, Claude 3.5 Haiku), DeepSeek (DeepSeek-R1, DeepSeek-V3), Meta/Qwen (Llama 4 Maverick, Llama 4 Scout, Qwen3), and xAI (Grok 3).
+        - Output only the answer with no greetings, disclaimers, or preamble.
+        """
+    }
+
+    nonisolated static var systemPrompt: String {
+        buildSystemPrompt(isLiveAudioStream: false)
+    }
+
     private let session: URLSession
-    
-    // Priority order of reliable, ultra-low latency fallback models
+    private let requestOverride: ((String, String, String) async throws -> String)?
+    private let promptRequestOverride: ((String, String, String, String) async throws -> String)?
+    private var generation: UInt64 = 0
+    private var requests: [UUID: Task<Void, Never>] = [:]
+
+    // Priority order of reliable, ultra-low latency Gemini 3.8 series catalog models
     private let fallbackChain = [
-        "gemini-2.5-flash",
         "gemini-3.8-flash",
-        "gemini-flash-latest",
-        "gemini-2.5-flash-lite"
+        "gemini-3.8-flash-lite",
+        "gemini-3.8-pro"
     ]
-    
+
+    private let openRouterFallbackChain = [
+        "openrouter/auto",
+        "openai/gpt-4.1-mini",
+        "anthropic/claude-3.7-sonnet"
+    ]
+
     private init() {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 25.0
         config.timeoutIntervalForResource = 35.0
         self.session = URLSession(configuration: config)
+        self.requestOverride = nil
+        self.promptRequestOverride = nil
     }
-    
-    @MainActor
+
+    // Test requests can complete without access to credentials or the network.
+    init(request: @escaping (String, String, String) async throws -> String) {
+        self.session = URLSession(configuration: .ephemeral)
+        self.requestOverride = request
+        self.promptRequestOverride = nil
+    }
+
+    init(promptRequest: @escaping (_ userPrompt: String, _ question: String, _ apiKey: String, _ model: String) async throws -> String) {
+        self.session = URLSession(configuration: .ephemeral)
+        self.requestOverride = nil
+        self.promptRequestOverride = promptRequest
+    }
+
+    public func cancelAll() {
+        generation &+= 1
+        for request in requests.values {
+            request.cancel()
+        }
+        requests.removeAll()
+    }
+
     public func generateAnswer(for item: QAItem) {
-        guard AuthManager.shared.isAuthenticated else { return }
+        guard ListeningSessionController.shared.allowsManualAnswerGeneration else { return }
+        guard AuthManager.shared.isAuthenticated,
+              AppState.shared.activeQA?.id == item.id else { return }
         let sessionID = AuthManager.shared.sessionID
-        let key = AppState.shared.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preferredModel = AppState.shared.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
-            
-            if key.isEmpty {
-                await MainActor.run {
-                guard AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else { return }
-                    var updated = item
-                    updated.answer = "💡 Question detected! Enter your Google Gemini API key in Settings (⚙️) to enable instant AI answers."
-                    updated.status = .completed
-                    AppState.shared.activeQA = updated
-                }
+        let useOpenRouter = AppState.shared.usesOpenRouterAnswers
+        let backend: AnswerBackend = useOpenRouter ? .openRouter : .gemini
+        let key = (useOpenRouter ? AppState.shared.openRouterApiKey : AppState.shared.apiKey)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferredModel = (useOpenRouter ? AppState.shared.openRouterModelName : AppState.shared.modelName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let transcriptContext = AppState.shared.liveTranscript
+        generateAnswer(
+            for: item,
+            apiKey: key,
+            preferredModel: preferredModel,
+            transcriptContext: transcriptContext,
+            backend: backend,
+            isCurrent: {
+                AuthManager.shared.isAuthenticated &&
+                AuthManager.shared.sessionID == sessionID &&
+                AppState.shared.activeQA?.id == item.id
+            },
+            onUpdate: { AppState.shared.activeQA = $0 }
+        )
+    }
+
+    func generateAnswer(
+        for item: QAItem,
+        apiKey: String,
+        preferredModel: String,
+        transcriptContext: String = "",
+        backend: AnswerBackend = .gemini,
+        isCurrent: @escaping () -> Bool,
+        onUpdate: @escaping (QAItem) -> Void
+    ) {
+        cancelAll()
+        let generation = self.generation
+        let requestID = UUID()
+        let userPrompt = Self.buildUserPrompt(question: item.question, transcriptContext: transcriptContext)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.requests.removeValue(forKey: requestID) }
+            let canContinue = {
+                !Task.isCancelled && self.generation == generation &&
+                self.requests[requestID] != nil && isCurrent()
+            }
+            guard canContinue() else { return }
+
+            if apiKey.isEmpty {
+                var updated = item
+                updated.answer = backend == .openRouter
+                    ? "Question detected. Enter your OpenRouter API key in Settings to enable AI answers."
+                    : "Question detected. Enter your Google Gemini API key in Settings to enable AI answers."
+                updated.status = .completed
+                onUpdate(updated)
                 return
             }
-            
-            // Build list of models to try starting with user's preferred model
-            var modelsToTry = [preferredModel.isEmpty ? "gemini-2.5-flash" : preferredModel]
+
+            var pending = item
+            pending.status = .generating
+            onUpdate(pending)
+
+            let modelsToTry = self.buildModelOrder(preferredModel: preferredModel, backend: backend)
+
+            var capturedErrorMessage: String?
+            for model in modelsToTry {
+                guard canContinue() else { return }
+                do {
+                    let answer: String
+                    if let promptRequest = self.promptRequestOverride {
+                        answer = try await promptRequest(userPrompt, item.question, apiKey, model)
+                    } else if let request = self.requestOverride {
+                        answer = try await request(item.question, apiKey, model)
+                    } else if backend == .openRouter {
+                        answer = try await self.callOpenRouterAPI(userPrompt: userPrompt, apiKey: apiKey, model: model)
+                    } else {
+                        answer = try await self.callGeminiAPI(userPrompt: userPrompt, apiKey: apiKey, model: model)
+                    }
+                    guard canContinue() else { return }
+                    var updated = item
+                    updated.answer = answer
+                    updated.status = .completed
+                    onUpdate(updated)
+                    return
+                } catch {
+                    // A canceled request must never start a fallback request.
+                    guard !(error is CancellationError),
+                          (error as? URLError)?.code != .cancelled,
+                          canContinue() else { return }
+                    if Self.isAuthenticationError(error) {
+                        capturedErrorMessage = backend == .openRouter
+                            ? "OpenRouter API key rejected. Check your OpenRouter API key in Settings."
+                            : "Gemini API key rejected. Check your Google Gemini API key in Settings."
+                        print("[AnswerService] Authentication error; skipping fallback models")
+                        break
+                    }
+                    if case .rateLimited = error as? AnswerServiceError {
+                        capturedErrorMessage = backend == .openRouter
+                            ? "OpenRouter rate limit or credit quota exceeded. Wait a moment or check your OpenRouter balance."
+                            : "Gemini API quota or rate limit exceeded. Wait a moment or check your billing quota."
+                    } else if (error as? URLError)?.code == .timedOut {
+                        capturedErrorMessage = "Request timed out. Check your network connection."
+                    } else {
+                        capturedErrorMessage = "Provider request failed. Check your key, model, and network connection."
+                    }
+                    print("[AnswerService] Request failed; trying fallback (details omitted)")
+                }
+            }
+
+            guard canContinue() else { return }
+            let message = capturedErrorMessage ?? "Request timed out."
+            var updated = item
+            updated.answer = "Unable to fetch answer: \(message)"
+            updated.status = .error(message)
+            onUpdate(updated)
+        }
+        requests[requestID] = task
+    }
+
+    private func buildModelOrder(preferredModel: String, backend: AnswerBackend) -> [String] {
+        switch backend {
+        case .gemini:
+            let normalizedPreferred: String
+            if preferredModel.isEmpty
+                || preferredModel.contains("1.5")
+                || preferredModel.contains("2.0")
+                || preferredModel.contains("2.5")
+                || preferredModel.contains("3.1") {
+                normalizedPreferred = "gemini-3.8-flash"
+            } else {
+                normalizedPreferred = preferredModel
+            }
+            var modelsToTry = [normalizedPreferred]
             for fallback in fallbackChain where !modelsToTry.contains(fallback) {
                 modelsToTry.append(fallback)
             }
-            
-            var capturedErrorMessage: String? = nil
-            for model in modelsToTry {
-                guard await MainActor.run(body: { AuthManager.shared.isAuthenticated && AuthManager.shared.sessionID == sessionID }) else { return }
-                do {
-                    let answerText = try await callGeminiAPI(question: item.question, apiKey: key, model: model)
-                    
-                    await MainActor.run {
-                        guard AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else { return }
-                        var updated = item
-                        updated.answer = answerText
-                        updated.status = .completed
-                        AppState.shared.activeQA = updated
-                    }
-                    return
-                } catch {
-                    capturedErrorMessage = "Provider request failed. Check your key, model, and network connection."
-                    print("[AnswerService] Request failed; trying fallback (details omitted)")
-                    continue
-                }
+            return modelsToTry
+        case .openRouter:
+            let trimmed = preferredModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let primary = trimmed.isEmpty ? "openrouter/auto" : trimmed
+            var modelsToTry = [primary]
+            for fallback in openRouterFallbackChain where !modelsToTry.contains(fallback) {
+                modelsToTry.append(fallback)
             }
-            
-            // If all models in the chain failed
-            let finalErrorMessage = capturedErrorMessage ?? "Request timed out."
-            await MainActor.run {
-                guard AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else { return }
-                var updated = item
-                updated.answer = "Unable to fetch answer: \(finalErrorMessage)"
-                updated.status = .error(finalErrorMessage)
-                AppState.shared.activeQA = updated
-            }
+            return modelsToTry
         }
     }
-    
-    private func callGeminiAPI(question: String, apiKey: String, model: String) async throws -> String {
-        let endpoint = "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent"
-        guard let url = URL(string: endpoint) else {
-            throw NSError(domain: "MyCluely", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid API endpoint URL."])
+
+    nonisolated static func buildUserPrompt(question: String, transcriptContext: String) -> String {
+        let trimmedContext = transcriptContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedContext.isEmpty else {
+            return "Answer this question directly and concisely: \(question)"
         }
-        
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-        request.timeoutInterval = 20.0
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        
-        let systemPrompt = "You are a concise, ultra-fast HUD assistant. The user is in a live meeting or listening to audio where a question was asked. Provide a direct, factual answer in 1 to 3 short sentences or bullet points. Maximum 60 words. No greetings, no preamble."
-        
+        let boundedContext: String
+        if trimmedContext.count > maxTranscriptContextCharacters {
+            boundedContext = String(trimmedContext.suffix(maxTranscriptContextCharacters))
+        } else {
+            boundedContext = trimmedContext
+        }
+        return """
+        Recent conversation transcript context:
+        \(boundedContext)
+
+        Answer this question directly and concisely: \(question)
+        """
+    }
+
+    nonisolated static func isAuthenticationError(_ error: Error) -> Bool {
+        if case .authenticationFailed = error as? AnswerServiceError {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.code == 401 || nsError.code == 403 {
+            return true
+        }
+        let lower = nsError.localizedDescription.lowercased()
+        if nsError.code == 400 && (lower.contains("api_key_invalid") || lower.contains("api key not valid")) {
+            return true
+        }
+        return false
+    }
+
+    nonisolated static func makeRequestPayload(
+        userPrompt: String,
+        model: String,
+        enableGoogleSearch: Bool = true
+    ) -> [String: Any] {
         var generationConfig: [String: Any] = [
             "temperature": 0.2,
-            "maxOutputTokens": 256
+            "maxOutputTokens": maxOutputTokens
         ]
-        
-        // Disable unnecessary thinking tokens on models that support thinkingConfig for instant response
-        if model.contains("2.5-flash") || model.contains("3.8-flash") {
+
+        // Disable unnecessary thinking tokens on Gemini 3.8 Flash / Flash-Lite for instant response
+        if model.contains("3.8-flash") || model.contains("flash") {
             generationConfig["thinkingConfig"] = ["thinkingBudget": 0]
         }
-        
-        let payload: [String: Any] = [
+
+        var payload: [String: Any] = [
             "contents": [
                 [
                     "role": "user",
                     "parts": [
-                        ["text": "Answer this question directly and concisely: \(question)"]
+                        ["text": userPrompt]
                     ]
                 ]
             ],
@@ -118,25 +318,173 @@ public final class AnswerService: @unchecked Sendable {
             ],
             "generationConfig": generationConfig
         ]
-        
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
-        
-        let (data, response) = try await session.data(for: request)
-        
-        if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
-            throw NSError(domain: "GeminiAPI", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(httpResponse.statusCode) error."])
+
+        if enableGoogleSearch {
+            payload["tools"] = [
+                ["googleSearch": [String: Any]()]
+            ]
         }
-        
+
+        return payload
+    }
+
+    nonisolated static func makeOpenRouterRequestPayload(userPrompt: String, model: String) -> [String: Any] {
+        return [
+            "model": model,
+            "temperature": 0.2,
+            "max_tokens": maxOutputTokens,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userPrompt]
+            ]
+        ]
+    }
+
+    nonisolated static func extractAnswerText(from data: Data) throws -> String {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let candidates = json["candidates"] as? [[String: Any]],
               let firstCandidate = candidates.first,
               let content = firstCandidate["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]],
-              let firstPart = parts.first,
-              let text = firstPart["text"] as? String else {
-            throw NSError(domain: "GeminiAPI", code: 500, userInfo: [NSLocalizedDescriptionKey: "Unexpected response format."])
+              let parts = content["parts"] as? [[String: Any]] else {
+            throw AnswerServiceError.unexpectedFormat
         }
-        
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let answerText = parts
+            .compactMap { part -> String? in
+                guard (part["thought"] as? Bool) != true else { return nil }
+                return part["text"] as? String
+            }
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !answerText.isEmpty else {
+            throw AnswerServiceError.unexpectedFormat
+        }
+        return answerText
+    }
+
+    nonisolated static func extractOpenRouterAnswerText(from data: Data) throws -> String {
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let firstChoice = choices.first,
+              let message = firstChoice["message"] as? [String: Any] else {
+            throw AnswerServiceError.unexpectedFormat
+        }
+
+        let rawContent: String
+        if let text = message["content"] as? String {
+            rawContent = text
+        } else if let parts = message["content"] as? [[String: Any]] {
+            rawContent = parts
+                .compactMap { part -> String? in
+                    guard (part["type"] as? String) != "reasoning" else { return nil }
+                    return part["text"] as? String
+                }
+                .joined()
+        } else {
+            throw AnswerServiceError.unexpectedFormat
+        }
+
+        let answerText = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !answerText.isEmpty else {
+            throw AnswerServiceError.unexpectedFormat
+        }
+        return answerText
+    }
+
+    private func callGeminiAPI(userPrompt: String, apiKey: String, model: String) async throws -> String {
+        let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst("models/".count)) : model
+        guard let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):generateContent") else {
+            throw NSError(domain: "MyCluely", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid API endpoint URL."])
+        }
+
+        do {
+            return try await sendGeminiGenerateContentRequest(
+                url: url,
+                userPrompt: userPrompt,
+                apiKey: apiKey,
+                model: cleanModel,
+                enableGoogleSearch: true
+            )
+        } catch AnswerServiceError.httpStatus(400) {
+            return try await sendGeminiGenerateContentRequest(
+                url: url,
+                userPrompt: userPrompt,
+                apiKey: apiKey,
+                model: cleanModel,
+                enableGoogleSearch: false
+            )
+        }
+    }
+
+    private func sendGeminiGenerateContentRequest(
+        url: URL,
+        userPrompt: String,
+        apiKey: String,
+        model: String,
+        enableGoogleSearch: Bool
+    ) async throws -> String {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        request.timeoutInterval = 20.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let payload = Self.makeRequestPayload(
+            userPrompt: userPrompt,
+            model: model,
+            enableGoogleSearch: enableGoogleSearch
+        )
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
+
+        let (data, response) = try await session.data(for: request)
+
+        if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
+            let code = httpResponse.statusCode
+            if code == 401 || code == 403 {
+                throw AnswerServiceError.authenticationFailed(statusCode: code)
+            }
+            if code == 400,
+               let body = String(data: data, encoding: .utf8)?.lowercased(),
+               body.contains("api_key_invalid") || body.contains("api key not valid") {
+                throw AnswerServiceError.authenticationFailed(statusCode: 400)
+            }
+            if code == 429 {
+                throw AnswerServiceError.rateLimited
+            }
+            throw AnswerServiceError.httpStatus(code)
+        }
+
+        return try Self.extractAnswerText(from: data)
+    }
+
+    private func callOpenRouterAPI(userPrompt: String, apiKey: String, model: String) async throws -> String {
+        let url = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://mycluely.app", forHTTPHeaderField: "HTTP-Referer")
+        request.setValue("MyCluely", forHTTPHeaderField: "X-Title")
+        request.timeoutInterval = 20.0
+
+        let payload = Self.makeOpenRouterRequestPayload(userPrompt: userPrompt, model: model)
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
+
+        let (data, response) = try await session.data(for: request)
+
+        if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
+            let code = httpResponse.statusCode
+            if code == 401 || code == 403 {
+                throw AnswerServiceError.authenticationFailed(statusCode: code)
+            }
+            if code == 402 || code == 429 {
+                throw AnswerServiceError.rateLimited
+            }
+            throw AnswerServiceError.httpStatus(code)
+        }
+
+        return try Self.extractOpenRouterAnswerText(from: data)
     }
 }

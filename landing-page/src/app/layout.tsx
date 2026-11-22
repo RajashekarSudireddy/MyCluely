@@ -17,22 +17,25 @@ const robotoMono = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "MyCluely — Real-Time AI Speech Assistant for macOS",
+  title: "MyCluely — Native macOS 14+ AI Speech Workspace & Floating HUD",
   description:
-    "Ultra-lightweight native macOS floating HUD for real-time speech monitoring and instantaneous AI question answering. Powered by Gemini Live API.",
+    "Compact Swift 6 macOS workspace and optional non-activating Floating HUD (~4.4 MB signed bundle) for real-time audio capture and streaming Q&A via Gemini 3.8 Live, OpenAI Live, and on-device Apple Speech.",
   keywords: [
-    "AI assistant",
-    "speech recognition",
-    "macOS",
-    "real-time",
-    "Gemini",
-    "meeting assistant",
-    "question answering",
+    "MyCluely",
+    "macOS 14",
+    "Swift 6",
+    "ScreenCaptureKit",
+    "Gemini 3.8 Live",
+    "OpenAI Live",
+    "gpt-live-1.1",
+    "SFSpeechRecognizer",
+    "floating HUD",
+    "real-time speech assistant",
   ],
   openGraph: {
-    title: "MyCluely — Real-Time AI Speech Assistant for macOS",
+    title: "MyCluely — Native macOS 14+ AI Speech Workspace & Floating HUD",
     description:
-      "Ultra-lightweight native macOS floating HUD for real-time speech monitoring and instantaneous AI question answering.",
+      "Resizable macOS main workspace, dedicated Settings window, and optional Floating HUD powered by Gemini 3.8 Live, OpenAI Live, and on-device Apple Speech.",
     type: "website",
   },
 };

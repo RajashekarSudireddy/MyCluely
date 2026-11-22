@@ -1,0 +1,918 @@
+import Foundation
+import CryptoKit
+
+// MARK: - Firebase Configuration
+
+public struct FirebaseConfig: Sendable, Equatable {
+    public let apiKey: String
+    public let projectId: String
+    public let googleAppId: String
+    public let clientId: String
+    public let reversedClientId: String
+    public let bundleId: String
+    public let databaseId: String
+
+    public init(
+        apiKey: String,
+        projectId: String,
+        googleAppId: String,
+        clientId: String,
+        reversedClientId: String,
+        bundleId: String,
+        databaseId: String = "(default)"
+    ) {
+        self.apiKey = apiKey
+        self.projectId = projectId
+        self.googleAppId = googleAppId
+        self.clientId = clientId
+        self.reversedClientId = reversedClientId
+        self.bundleId = bundleId
+        self.databaseId = databaseId
+    }
+
+    public static func load(from plistData: Data, databaseId: String? = nil) throws -> FirebaseConfig {
+        let raw = try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)
+        guard let dict = raw as? [String: Any] else {
+            throw AuthError.backendError("Invalid Firebase configuration plist format.")
+        }
+        let apiKey = (dict["API_KEY"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let projectId = (dict["PROJECT_ID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let googleAppId = (dict["GOOGLE_APP_ID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let clientId = (dict["CLIENT_ID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let reversedClientId = (dict["REVERSED_CLIENT_ID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let bundleId = (dict["BUNDLE_ID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let plistDatabaseId = (dict["DATABASE_ID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDatabaseId = [databaseId, plistDatabaseId]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? "(default)"
+
+        guard !apiKey.isEmpty, !projectId.isEmpty else {
+            throw AuthError.backendError("Firebase configuration is missing API_KEY or PROJECT_ID.")
+        }
+
+        return FirebaseConfig(
+            apiKey: apiKey,
+            projectId: projectId,
+            googleAppId: googleAppId,
+            clientId: clientId,
+            reversedClientId: reversedClientId,
+            bundleId: bundleId,
+            databaseId: resolvedDatabaseId
+        )
+    }
+
+    public static func loadDefault() -> FirebaseConfig? {
+        let plistCandidates: [URL?] = [
+            Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist"),
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/GoogleService-Info.plist"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("Resources/GoogleService-Info.plist")
+        ]
+
+        guard let plistURL = plistCandidates.compactMap({ $0 }).first(where: { FileManager.default.isReadableFile(atPath: $0.path) }),
+              let plistData = try? Data(contentsOf: plistURL) else {
+            return nil
+        }
+
+        let configuredDatabaseId = loadConfiguredDatabaseId()
+        return try? load(from: plistData, databaseId: configuredDatabaseId)
+    }
+
+    private static func loadConfiguredDatabaseId() -> String? {
+        let configCandidates: [URL?] = [
+            Bundle.main.url(forResource: "firebase", withExtension: "json"),
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/firebase.json"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("firebase.json")
+        ]
+        for url in configCandidates.compactMap({ $0 }) {
+            guard FileManager.default.isReadableFile(atPath: url.path),
+                  let data = try? Data(contentsOf: url),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let firestore = json["firestore"] as? [String: Any],
+                  let db = firestore["database"] as? String else {
+                continue
+            }
+            let trimmed = db.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Firebase Session, Synced Settings & Encrypted Credentials
+
+public struct FirebaseAuthSession: Codable, Equatable, Sendable {
+    public let uid: String
+    public let email: String
+    public let displayName: String
+    public let avatarUrl: String?
+    public let authProvider: AuthProvider
+    public var idToken: String
+    public var refreshToken: String
+    public var expiresAt: Date
+
+    public init(
+        uid: String,
+        email: String,
+        displayName: String,
+        avatarUrl: String? = nil,
+        authProvider: AuthProvider,
+        idToken: String,
+        refreshToken: String,
+        expiresAt: Date
+    ) {
+        self.uid = uid
+        self.email = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.displayName = displayName
+        self.avatarUrl = avatarUrl
+        self.authProvider = authProvider
+        self.idToken = idToken
+        self.refreshToken = refreshToken
+        self.expiresAt = expiresAt
+    }
+
+    public var isExpired: Bool {
+        Date().addingTimeInterval(60) >= expiresAt
+    }
+}
+
+public struct SyncedUserSettings: Codable, Equatable, Sendable {
+    public var audioSource: String
+    public var aiProvider: String
+    public var answeringMode: String
+    public var geminiLiveModel: String
+    public var modelName: String
+    public var openAIModelName: String
+    public var openRouterModelName: String
+    public var autoAnswer: Bool
+    public var speakAnswersAloud: Bool
+    public var updatedAt: Date
+
+    public init(
+        audioSource: String,
+        aiProvider: String,
+        answeringMode: String,
+        geminiLiveModel: String,
+        modelName: String,
+        openAIModelName: String,
+        openRouterModelName: String = "openrouter/auto",
+        autoAnswer: Bool,
+        speakAnswersAloud: Bool,
+        updatedAt: Date = Date()
+    ) {
+        self.audioSource = audioSource
+        self.aiProvider = aiProvider
+        self.answeringMode = answeringMode
+        self.geminiLiveModel = geminiLiveModel
+        self.modelName = modelName
+        self.openAIModelName = openAIModelName
+        self.openRouterModelName = openRouterModelName
+        self.autoAnswer = autoAnswer
+        self.speakAnswersAloud = speakAnswersAloud
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct EncryptedCloudCredentials: Codable, Equatable, Sendable {
+    public static let currentAlgorithm = "aes-gcm-hkdf-sha256-v1"
+
+    public var geminiCiphertext: String
+    public var openaiCiphertext: String
+    public var openrouterCiphertext: String
+    public var algorithm: String
+    public var updatedAt: Date
+
+    public init(
+        geminiCiphertext: String,
+        openaiCiphertext: String,
+        openrouterCiphertext: String = "",
+        algorithm: String = EncryptedCloudCredentials.currentAlgorithm,
+        updatedAt: Date = Date()
+    ) {
+        self.geminiCiphertext = geminiCiphertext
+        self.openaiCiphertext = openaiCiphertext
+        self.openrouterCiphertext = openrouterCiphertext
+        self.algorithm = algorithm
+        self.updatedAt = updatedAt
+    }
+
+    public static func encrypt(
+        geminiApiKey: String?,
+        openaiApiKey: String?,
+        openRouterApiKey: String? = nil,
+        uid: String,
+        projectId: String,
+        updatedAt: Date = Date()
+    ) throws -> EncryptedCloudCredentials {
+        let trimmedGemini = geminiApiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedOpenAI = openaiApiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedOpenRouter = openRouterApiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let geminiCiphertext = try encryptString(trimmedGemini, uid: uid, projectId: projectId)
+        let openaiCiphertext = try encryptString(trimmedOpenAI, uid: uid, projectId: projectId)
+        let openrouterCiphertext = try encryptString(trimmedOpenRouter, uid: uid, projectId: projectId)
+        return EncryptedCloudCredentials(
+            geminiCiphertext: geminiCiphertext,
+            openaiCiphertext: openaiCiphertext,
+            openrouterCiphertext: openrouterCiphertext,
+            algorithm: currentAlgorithm,
+            updatedAt: updatedAt
+        )
+    }
+
+    public func decrypt(uid: String, projectId: String) throws -> (geminiApiKey: String?, openaiApiKey: String?, openRouterApiKey: String?) {
+        guard algorithm == Self.currentAlgorithm else {
+            throw AuthError.backendError("Unsupported cloud credential encryption algorithm.")
+        }
+        let gemini = try Self.decryptString(geminiCiphertext, uid: uid, projectId: projectId)
+        let openAI = try Self.decryptString(openaiCiphertext, uid: uid, projectId: projectId)
+        let openRouter = try Self.decryptString(openrouterCiphertext, uid: uid, projectId: projectId)
+        return (
+            geminiApiKey: gemini.isEmpty ? nil : gemini,
+            openaiApiKey: openAI.isEmpty ? nil : openAI,
+            openRouterApiKey: openRouter.isEmpty ? nil : openRouter
+        )
+    }
+
+    private static func deriveKey(uid: String, projectId: String) -> SymmetricKey {
+        let ikm = SymmetricKey(data: Data("\(projectId):\(uid)".utf8))
+        let salt = Data("com.mycluely.cloud-credentials.v1".utf8)
+        let info = Data("aes-gcm-256".utf8)
+        return HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt, info: info, outputByteCount: 32)
+    }
+
+    private static func encryptString(_ plaintext: String, uid: String, projectId: String) throws -> String {
+        guard !plaintext.isEmpty else { return "" }
+        let key = deriveKey(uid: uid, projectId: projectId)
+        let sealed = try AES.GCM.seal(Data(plaintext.utf8), using: key)
+        guard let combined = sealed.combined else {
+            throw AuthError.backendError("Could not encode encrypted cloud credentials.")
+        }
+        return combined.base64EncodedString()
+    }
+
+    private static func decryptString(_ ciphertext: String, uid: String, projectId: String) throws -> String {
+        let trimmed = ciphertext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard let data = Data(base64Encoded: trimmed) else {
+            throw AuthError.backendError("Stored cloud credentials are malformed.")
+        }
+        let key = deriveKey(uid: uid, projectId: projectId)
+        let sealedBox = try AES.GCM.SealedBox(combined: data)
+        let decrypted = try AES.GCM.open(sealedBox, using: key)
+        guard let string = String(data: decrypted, encoding: .utf8) else {
+            throw AuthError.backendError("Decrypted cloud credentials are invalid UTF-8.")
+        }
+        return string
+    }
+}
+
+public struct FirebaseUserDocument: Codable, Equatable, Sendable {
+    public let uid: String
+    public var email: String
+    public var displayName: String
+    public var avatarUrl: String?
+    public let authProvider: AuthProvider
+    public var settings: SyncedUserSettings?
+    public var encryptedCredentials: EncryptedCloudCredentials?
+    public let createdAt: Date
+    public var updatedAt: Date
+    public var lastLoginAt: Date
+
+    public init(
+        uid: String,
+        email: String,
+        displayName: String,
+        avatarUrl: String? = nil,
+        authProvider: AuthProvider,
+        settings: SyncedUserSettings? = nil,
+        encryptedCredentials: EncryptedCloudCredentials? = nil,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        lastLoginAt: Date = Date()
+    ) {
+        self.uid = uid
+        self.email = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.displayName = displayName
+        self.avatarUrl = avatarUrl
+        self.authProvider = authProvider
+        self.settings = settings
+        self.encryptedCredentials = encryptedCredentials
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.lastLoginAt = lastLoginAt
+    }
+}
+
+// MARK: - Firebase Backend Protocol
+
+public protocol FirebaseBackendClient: Sendable {
+    var projectId: String { get }
+    func signUp(email: String, password: String, displayName: String) async throws -> FirebaseAuthSession
+    func signIn(email: String, password: String) async throws -> FirebaseAuthSession
+    func signInWithGoogle(
+        idToken: String?,
+        accessToken: String?,
+        fallbackIdentity: GoogleUserIdentity
+    ) async throws -> FirebaseAuthSession
+    func refreshSession(refreshToken: String) async throws -> FirebaseAuthSession
+    func deleteAuthAccount(idToken: String) async throws
+    func fetchUserDocument(uid: String, idToken: String) async throws -> FirebaseUserDocument?
+    func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String) async throws
+    func deleteUserDocument(uid: String, idToken: String) async throws
+}
+
+// MARK: - Firebase REST Backend Implementation
+
+public final class FirebaseRESTBackendService: FirebaseBackendClient {
+    public let config: FirebaseConfig
+    public var projectId: String { config.projectId }
+
+    public init(config: FirebaseConfig) {
+        self.config = config
+    }
+
+    public static func fromDefaultConfig() -> FirebaseRESTBackendService? {
+        guard let config = FirebaseConfig.loadDefault() else { return nil }
+        return FirebaseRESTBackendService(config: config)
+    }
+
+    // MARK: - Firebase Auth REST
+
+    public func signUp(email: String, password: String, displayName: String) async throws -> FirebaseAuthSession {
+        struct SignUpRequest: Encodable {
+            let email: String
+            let password: String
+            let returnSecureToken: Bool
+        }
+        struct SignUpResponse: Decodable {
+            let localId: String
+            let email: String?
+            let idToken: String
+            let refreshToken: String
+            let expiresIn: String?
+        }
+
+        let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackName = normalizedEmail.components(separatedBy: "@").first ?? "User"
+        let effectiveName = boundedDisplayName(displayName.isEmpty ? fallbackName : displayName)
+
+        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signUp")!
+        let response: SignUpResponse = try await postIdentityToolkit(
+            url: url,
+            body: SignUpRequest(email: normalizedEmail, password: password, returnSecureToken: true),
+            defaultProvider: .emailPassword
+        )
+
+        var activeIdToken = response.idToken
+        var activeRefreshToken = response.refreshToken
+        var activeExpiresIn = response.expiresIn
+
+        if !effectiveName.isEmpty {
+            struct UpdateProfileRequest: Encodable {
+                let idToken: String
+                let displayName: String
+                let returnSecureToken: Bool
+            }
+            struct UpdateProfileResponse: Decodable {
+                let idToken: String?
+                let refreshToken: String?
+                let expiresIn: String?
+            }
+            let updateURL = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:update")!
+            if let updated: UpdateProfileResponse = try? await postIdentityToolkit(
+                url: updateURL,
+                body: UpdateProfileRequest(idToken: activeIdToken, displayName: effectiveName, returnSecureToken: true),
+                defaultProvider: .emailPassword
+            ) {
+                activeIdToken = updated.idToken ?? activeIdToken
+                activeRefreshToken = updated.refreshToken ?? activeRefreshToken
+                activeExpiresIn = updated.expiresIn ?? activeExpiresIn
+            }
+        }
+
+        let ttl = TimeInterval(activeExpiresIn ?? "") ?? 3600
+        return FirebaseAuthSession(
+            uid: response.localId,
+            email: response.email ?? normalizedEmail,
+            displayName: effectiveName,
+            avatarUrl: nil,
+            authProvider: .emailPassword,
+            idToken: activeIdToken,
+            refreshToken: activeRefreshToken,
+            expiresAt: Date().addingTimeInterval(ttl)
+        )
+    }
+
+    public func signIn(email: String, password: String) async throws -> FirebaseAuthSession {
+        struct SignInRequest: Encodable {
+            let email: String
+            let password: String
+            let returnSecureToken: Bool
+        }
+        struct SignInResponse: Decodable {
+            let localId: String
+            let email: String?
+            let displayName: String?
+            let idToken: String
+            let refreshToken: String
+            let expiresIn: String?
+        }
+
+        let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword")!
+        let response: SignInResponse = try await postIdentityToolkit(
+            url: url,
+            body: SignInRequest(email: normalizedEmail, password: password, returnSecureToken: true),
+            defaultProvider: .emailPassword
+        )
+
+        let resolvedEmail = (response.email ?? normalizedEmail).lowercased()
+        let fallbackName = resolvedEmail.components(separatedBy: "@").first ?? "User"
+        var resolvedName = response.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var resolvedAvatar: String?
+
+        if resolvedName.isEmpty, let lookup = try? await lookupAccount(idToken: response.idToken) {
+            resolvedName = lookup.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            resolvedAvatar = lookup.photoUrl
+        }
+
+        let ttl = TimeInterval(response.expiresIn ?? "") ?? 3600
+        return FirebaseAuthSession(
+            uid: response.localId,
+            email: resolvedEmail,
+            displayName: boundedDisplayName(resolvedName.isEmpty ? fallbackName : resolvedName),
+            avatarUrl: sanitizedHttpURL(resolvedAvatar),
+            authProvider: .emailPassword,
+            idToken: response.idToken,
+            refreshToken: response.refreshToken,
+            expiresAt: Date().addingTimeInterval(ttl)
+        )
+    }
+
+    public func signInWithGoogle(
+        idToken: String?,
+        accessToken: String?,
+        fallbackIdentity: GoogleUserIdentity
+    ) async throws -> FirebaseAuthSession {
+        struct SignInWithIdpRequest: Encodable {
+            let postBody: String
+            let requestUri: String
+            let returnIdpCredential: Bool
+            let returnSecureToken: Bool
+        }
+        struct SignInWithIdpResponse: Decodable {
+            let localId: String
+            let email: String?
+            let displayName: String?
+            let photoUrl: String?
+            let idToken: String
+            let refreshToken: String
+            let expiresIn: String?
+            let emailVerified: Bool?
+        }
+
+        let allowedChars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        let postBody: String
+        if let idToken, !idToken.isEmpty {
+            let encoded = idToken.addingPercentEncoding(withAllowedCharacters: allowedChars) ?? idToken
+            postBody = "id_token=\(encoded)&providerId=google.com"
+        } else if let accessToken, !accessToken.isEmpty {
+            let encoded = accessToken.addingPercentEncoding(withAllowedCharacters: allowedChars) ?? accessToken
+            postBody = "access_token=\(encoded)&providerId=google.com"
+        } else {
+            throw AuthError.googleAuthFailed("Missing Google OAuth credential token.")
+        }
+
+        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp")!
+        let response: SignInWithIdpResponse = try await postIdentityToolkit(
+            url: url,
+            body: SignInWithIdpRequest(
+                postBody: postBody,
+                requestUri: ["http", "://", "localhost"].joined(),
+                returnIdpCredential: true,
+                returnSecureToken: true
+            ),
+            defaultProvider: .google
+        )
+
+        if let verified = response.emailVerified, !verified {
+            throw AuthError.googleAuthFailed("Google did not verify this account's email address.")
+        }
+
+        let resolvedEmail = (response.email ?? fallbackIdentity.email).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawName = (response.displayName ?? fallbackIdentity.displayName).trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackName = resolvedEmail.components(separatedBy: "@").first ?? "Google User"
+        let resolvedAvatar = sanitizedHttpURL(response.photoUrl ?? fallbackIdentity.avatarUrl)
+        let ttl = TimeInterval(response.expiresIn ?? "") ?? 3600
+
+        return FirebaseAuthSession(
+            uid: response.localId,
+            email: resolvedEmail,
+            displayName: boundedDisplayName(rawName.isEmpty ? fallbackName : rawName),
+            avatarUrl: resolvedAvatar,
+            authProvider: .google,
+            idToken: response.idToken,
+            refreshToken: response.refreshToken,
+            expiresAt: Date().addingTimeInterval(ttl)
+        )
+    }
+
+    public func refreshSession(refreshToken: String) async throws -> FirebaseAuthSession {
+        struct RefreshResponse: Decodable {
+            let id_token: String
+            let refresh_token: String
+            let expires_in: String?
+            let user_id: String?
+        }
+
+        let url = URL(string: "https://securetoken.googleapis.com/v1/token")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue(config.apiKey, forHTTPHeaderField: "x-goog-api-key")
+        if !config.bundleId.isEmpty {
+            request.setValue(config.bundleId, forHTTPHeaderField: "X-Ios-Bundle-Identifier")
+        }
+
+        let allowedChars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        let encodedRefresh = refreshToken.addingPercentEncoding(withAllowedCharacters: allowedChars) ?? refreshToken
+        request.httpBody = Data("grant_type=refresh_token&refresh_token=\(encodedRefresh)".utf8)
+
+        let (data, httpResponse) = try await performRequest(request)
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw mapIdentityToolkitError(data: data, statusCode: httpResponse.statusCode, defaultProvider: .emailPassword)
+        }
+        guard let decoded = try? JSONDecoder().decode(RefreshResponse.self, from: data) else {
+            throw AuthError.backendError("Invalid Firebase token refresh response.")
+        }
+
+        let lookup = try? await lookupAccount(idToken: decoded.id_token)
+        let uid = decoded.user_id ?? lookup?.localId ?? ""
+        let email = lookup?.email?.lowercased() ?? ""
+        let provider: AuthProvider = (lookup?.providerUserInfo?.contains(where: { $0.providerId == "google.com" }) == true)
+            ? .google
+            : .emailPassword
+        let fallbackName = email.components(separatedBy: "@").first ?? "User"
+        let displayName = boundedDisplayName((lookup?.displayName?.isEmpty == false ? lookup?.displayName : nil) ?? fallbackName)
+        let ttl = TimeInterval(decoded.expires_in ?? "") ?? 3600
+
+        return FirebaseAuthSession(
+            uid: uid,
+            email: email,
+            displayName: displayName,
+            avatarUrl: sanitizedHttpURL(lookup?.photoUrl),
+            authProvider: provider,
+            idToken: decoded.id_token,
+            refreshToken: decoded.refresh_token,
+            expiresAt: Date().addingTimeInterval(ttl)
+        )
+    }
+
+    public func deleteAuthAccount(idToken: String) async throws {
+        struct DeleteRequest: Encodable {
+            let idToken: String
+        }
+        struct EmptyResponse: Decodable {}
+        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:delete")!
+        let _: EmptyResponse = try await postIdentityToolkit(
+            url: url,
+            body: DeleteRequest(idToken: idToken),
+            defaultProvider: .emailPassword
+        )
+    }
+
+    // MARK: - Cloud Firestore REST
+
+    public func fetchUserDocument(uid: String, idToken: String) async throws -> FirebaseUserDocument? {
+        let url = userDocumentURL(uid: uid)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
+
+        let (data, httpResponse) = try await performRequest(request)
+        if httpResponse.statusCode == 404 {
+            return nil
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw AuthError.backendError("Could not load user profile from Firestore (HTTP \(httpResponse.statusCode)).")
+        }
+        return try decodeFirestoreUserDocument(from: data, fallbackUid: uid)
+    }
+
+    public func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String) async throws {
+        let url = userDocumentURL(uid: document.uid)
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encodeFirestoreUserDocument(document)
+
+        let (_, httpResponse) = try await performRequest(request)
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw AuthError.backendError("Could not sync user profile to Firestore (HTTP \(httpResponse.statusCode)).")
+        }
+    }
+
+    public func deleteUserDocument(uid: String, idToken: String) async throws {
+        let url = userDocumentURL(uid: uid)
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
+
+        let (_, httpResponse) = try await performRequest(request)
+        if httpResponse.statusCode == 404 {
+            return
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw AuthError.backendError("Could not delete user data from Firestore (HTTP \(httpResponse.statusCode)).")
+        }
+    }
+
+    // MARK: - Internal Helpers
+
+    private struct LookupResponse: Decodable {
+        struct ProviderInfo: Decodable {
+            let providerId: String?
+        }
+        struct UserRecord: Decodable {
+            let localId: String
+            let email: String?
+            let displayName: String?
+            let photoUrl: String?
+            let providerUserInfo: [ProviderInfo]?
+        }
+        let users: [UserRecord]?
+    }
+
+    private func lookupAccount(idToken: String) async throws -> LookupResponse.UserRecord? {
+        struct LookupRequest: Encodable {
+            let idToken: String
+        }
+        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:lookup")!
+        let decoded: LookupResponse = try await postIdentityToolkit(
+            url: url,
+            body: LookupRequest(idToken: idToken),
+            defaultProvider: .emailPassword
+        )
+        return decoded.users?.first
+    }
+
+    private func postIdentityToolkit<RequestBody: Encodable, ResponseBody: Decodable>(
+        url: URL,
+        body: RequestBody,
+        defaultProvider: AuthProvider
+    ) async throws -> ResponseBody {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(config.apiKey, forHTTPHeaderField: "x-goog-api-key")
+        if !config.bundleId.isEmpty {
+            request.setValue(config.bundleId, forHTTPHeaderField: "X-Ios-Bundle-Identifier")
+        }
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let (data, httpResponse) = try await performRequest(request)
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw mapIdentityToolkitError(data: data, statusCode: httpResponse.statusCode, defaultProvider: defaultProvider)
+        }
+        if ResponseBody.self == EmptyPayload.self, let empty = EmptyPayload() as? ResponseBody {
+            return empty
+        }
+        do {
+            return try JSONDecoder().decode(ResponseBody.self, from: data)
+        } catch {
+            throw AuthError.backendError("Unexpected Firebase Auth response format.")
+        }
+    }
+
+    private struct EmptyPayload: Decodable {}
+
+    private func performRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw AuthError.backendError("Received a non-HTTP response from Firebase.")
+            }
+            return (data, httpResponse)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let authError as AuthError {
+            throw authError
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw AuthError.backendError("Network error while contacting Firebase. Please check your connection.")
+        }
+    }
+
+    private func userDocumentURL(uid: String) -> URL {
+        let encodedDB = config.databaseId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "(default)"
+        let encodedUID = uid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? uid
+        return URL(string: "https://firestore.googleapis.com/v1/projects/\(config.projectId)/databases/\(encodedDB)/documents/users/\(encodedUID)")!
+    }
+
+    private func mapIdentityToolkitError(data: Data, statusCode: Int, defaultProvider: AuthProvider) -> AuthError {
+        struct FirebaseErrorEnvelope: Decodable {
+            struct InnerError: Decodable {
+                let message: String?
+            }
+            let error: InnerError?
+        }
+
+        let rawMessage = (try? JSONDecoder().decode(FirebaseErrorEnvelope.self, from: data))?.error?.message ?? ""
+        let code = rawMessage.split(separator: ":").first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? rawMessage
+
+        switch code {
+        case "EMAIL_EXISTS":
+            return .userAlreadyExists
+        case "EMAIL_NOT_FOUND", "USER_NOT_FOUND":
+            return .userNotFound
+        case "INVALID_PASSWORD":
+            return .incorrectPassword
+        case "INVALID_LOGIN_CREDENTIALS":
+            return .backendError("Incorrect email or password. Please try again.")
+        case "INVALID_EMAIL":
+            return .invalidEmail
+        case "WEAK_PASSWORD":
+            return .passwordTooShort
+        case "TOO_MANY_ATTEMPTS_TRY_LATER":
+            return .backendError("Too many sign-in attempts. Please wait a moment and try again.")
+        case "USER_DISABLED":
+            return .backendError("This account has been disabled.")
+        case "OPERATION_NOT_ALLOWED":
+            return .backendError("This sign-in method is not enabled for this Firebase project.")
+        case "TOKEN_EXPIRED", "INVALID_ID_TOKEN", "CREDENTIAL_TOO_OLD_LOGIN_AGAIN":
+            return .backendError("Your session expired. Please sign in again.")
+        case "INVALID_IDP_RESPONSE":
+            return .googleAuthFailed("Google credential could not be verified by Firebase.")
+        default:
+            if defaultProvider == .google {
+                return .googleAuthFailed("Firebase authentication failed (HTTP \(statusCode)).")
+            }
+            return .backendError("Firebase authentication failed (HTTP \(statusCode)).")
+        }
+    }
+
+    private func boundedDisplayName(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "User" }
+        return String(trimmed.prefix(120))
+    }
+
+    private func sanitizedHttpURL(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 2048,
+              trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") else {
+            return nil
+        }
+        return trimmed
+    }
+
+    // MARK: - Firestore REST Document Encoding & Decoding
+
+    private func encodeFirestoreUserDocument(_ doc: FirebaseUserDocument) throws -> Data {
+        var fields: [String: Any] = [
+            "uid": ["stringValue": doc.uid],
+            "email": ["stringValue": doc.email],
+            "displayName": ["stringValue": boundedDisplayName(doc.displayName)],
+            "authProvider": ["stringValue": doc.authProvider.rawValue],
+            "createdAt": ["timestampValue": Self.formatTimestamp(doc.createdAt)],
+            "updatedAt": ["timestampValue": Self.formatTimestamp(doc.updatedAt)],
+            "lastLoginAt": ["timestampValue": Self.formatTimestamp(doc.lastLoginAt)]
+        ]
+
+        if let avatar = sanitizedHttpURL(doc.avatarUrl) {
+            fields["avatarUrl"] = ["stringValue": avatar]
+        } else {
+            fields["avatarUrl"] = ["nullValue": "NULL_VALUE"]
+        }
+
+        if let settings = doc.settings {
+            let settingsFields: [String: Any] = [
+                "audioSource": ["stringValue": settings.audioSource],
+                "aiProvider": ["stringValue": settings.aiProvider],
+                "answeringMode": ["stringValue": settings.answeringMode],
+                "geminiLiveModel": ["stringValue": String(settings.geminiLiveModel.prefix(128))],
+                "modelName": ["stringValue": String(settings.modelName.prefix(128))],
+                "openAIModelName": ["stringValue": String(settings.openAIModelName.prefix(128))],
+                "openRouterModelName": ["stringValue": String(settings.openRouterModelName.prefix(128))],
+                "autoAnswer": ["booleanValue": settings.autoAnswer],
+                "speakAnswersAloud": ["booleanValue": settings.speakAnswersAloud],
+                "updatedAt": ["timestampValue": Self.formatTimestamp(settings.updatedAt)]
+            ]
+            fields["settings"] = ["mapValue": ["fields": settingsFields]]
+        }
+
+        if let creds = doc.encryptedCredentials {
+            let credFields: [String: Any] = [
+                "geminiCiphertext": ["stringValue": creds.geminiCiphertext],
+                "openaiCiphertext": ["stringValue": creds.openaiCiphertext],
+                "openrouterCiphertext": ["stringValue": creds.openrouterCiphertext],
+                "algorithm": ["stringValue": creds.algorithm],
+                "updatedAt": ["timestampValue": Self.formatTimestamp(creds.updatedAt)]
+            ]
+            fields["encryptedCredentials"] = ["mapValue": ["fields": credFields]]
+        }
+
+        return try JSONSerialization.data(withJSONObject: ["fields": fields], options: [])
+    }
+
+    private func decodeFirestoreUserDocument(from data: Data, fallbackUid: String) throws -> FirebaseUserDocument {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let fields = root["fields"] as? [String: Any] else {
+            throw AuthError.backendError("Invalid Firestore user document payload.")
+        }
+
+        let uid = Self.stringField("uid", in: fields) ?? fallbackUid
+        let email = Self.stringField("email", in: fields) ?? ""
+        let displayName = Self.stringField("displayName", in: fields) ?? (email.components(separatedBy: "@").first ?? "User")
+        let avatarUrl = Self.stringField("avatarUrl", in: fields)
+        let providerRaw = Self.stringField("authProvider", in: fields) ?? ""
+        let authProvider: AuthProvider = (providerRaw == AuthProvider.google.rawValue || providerRaw == "google")
+            ? .google
+            : .emailPassword
+
+        let createdAt = Self.timestampField("createdAt", in: fields) ?? Date()
+        let updatedAt = Self.timestampField("updatedAt", in: fields) ?? createdAt
+        let lastLoginAt = Self.timestampField("lastLoginAt", in: fields) ?? updatedAt
+
+        var settings: SyncedUserSettings?
+        if let settingsFields = Self.mapFields("settings", in: fields) {
+            settings = SyncedUserSettings(
+                audioSource: Self.stringField("audioSource", in: settingsFields) ?? AudioSourceType.microphone.rawValue,
+                aiProvider: Self.stringField("aiProvider", in: settingsFields) ?? AIProvider.gemini.rawValue,
+                answeringMode: Self.stringField("answeringMode", in: settingsFields) ?? AnsweringMode.liveStreaming.rawValue,
+                geminiLiveModel: Self.stringField("geminiLiveModel", in: settingsFields) ?? "gemini-3.8-live",
+                modelName: Self.stringField("modelName", in: settingsFields) ?? "gemini-3.8-flash",
+                openAIModelName: Self.stringField("openAIModelName", in: settingsFields) ?? "gpt-live-1.1",
+                openRouterModelName: Self.stringField("openRouterModelName", in: settingsFields) ?? "openrouter/auto",
+                autoAnswer: Self.boolField("autoAnswer", in: settingsFields) ?? true,
+                speakAnswersAloud: Self.boolField("speakAnswersAloud", in: settingsFields) ?? false,
+                updatedAt: Self.timestampField("updatedAt", in: settingsFields) ?? updatedAt
+            )
+        }
+
+        var encryptedCredentials: EncryptedCloudCredentials?
+        if let credFields = Self.mapFields("encryptedCredentials", in: fields) {
+            encryptedCredentials = EncryptedCloudCredentials(
+                geminiCiphertext: Self.stringField("geminiCiphertext", in: credFields) ?? "",
+                openaiCiphertext: Self.stringField("openaiCiphertext", in: credFields) ?? "",
+                openrouterCiphertext: Self.stringField("openrouterCiphertext", in: credFields) ?? "",
+                algorithm: Self.stringField("algorithm", in: credFields) ?? EncryptedCloudCredentials.currentAlgorithm,
+                updatedAt: Self.timestampField("updatedAt", in: credFields) ?? updatedAt
+            )
+        }
+
+        return FirebaseUserDocument(
+            uid: uid,
+            email: email,
+            displayName: displayName,
+            avatarUrl: sanitizedHttpURL(avatarUrl),
+            authProvider: authProvider,
+            settings: settings,
+            encryptedCredentials: encryptedCredentials,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            lastLoginAt: lastLoginAt
+        )
+    }
+
+    private static func stringField(_ key: String, in fields: [String: Any]) -> String? {
+        (fields[key] as? [String: Any])?["stringValue"] as? String
+    }
+
+    private static func boolField(_ key: String, in fields: [String: Any]) -> Bool? {
+        (fields[key] as? [String: Any])?["booleanValue"] as? Bool
+    }
+
+    private static func timestampField(_ key: String, in fields: [String: Any]) -> Date? {
+        guard let raw = (fields[key] as? [String: Any])?["timestampValue"] as? String else { return nil }
+        return parseTimestamp(raw)
+    }
+
+    private static func mapFields(_ key: String, in fields: [String: Any]) -> [String: Any]? {
+        ((fields[key] as? [String: Any])?["mapValue"] as? [String: Any])?["fields"] as? [String: Any]
+    }
+
+    private static func formatTimestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: date)
+    }
+
+    private static func parseTimestamp(_ raw: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: raw) { return date }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: raw)
+    }
+}

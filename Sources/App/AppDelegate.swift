@@ -1,53 +1,100 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
-import Speech
+import Combine
+
+private let hotKeySignature: OSType = 0x4D43_4C59 // 'MCLY'
+private let pauseHotKeyIdentifier: UInt32 = 1
+private let hudHotKeyIdentifier: UInt32 = 2
 
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private var hudWindow: FloatingHUDWindow?
     private var statusItem: NSStatusItem?
-    private var audioConsentGranted = false
+    private var currentHUD: FloatingHUDWindow? { FloatingHUDWindow.shared ?? FloatingHUDWindow.current }
+    private let statusMenu = NSMenu()
+    private weak var windowMenuToggleHUDItem: NSMenuItem?
+    private lazy var session = ListeningSessionController.shared
+    private var subscriptions = Set<AnyCancellable>()
+    private var isTerminating = false
+    private var keyboardMonitor: Any?
+    private var hotKeyEventHandler: EventHandlerRef?
+    private var pauseHotKeyRef: EventHotKeyRef?
+    private var hudHotKeyRef: EventHotKeyRef?
+    private var lastGlobalPauseHotKeyUptime: TimeInterval = 0
+    private var lastGlobalHUDHotKeyUptime: TimeInterval = 0
+    private lazy var windows: AppWindowCoordinator = AppWindowCoordinator(
+        mainContent: { [weak self] in
+            AnyView(MainWindowView(
+                appState: .shared,
+                session: .shared,
+                onShowHUD: { [weak self] in self?.toggleHUD() },
+                onOpenSettings: { [weak self] in self?.openSettings() }
+            ))
+        },
+        settingsContent: { [weak self] in
+            AnyView(SettingsWindowView(appState: .shared, onClose: { [weak self] in self?.windows.closeSettingsWindow() }))
+        },
+        onMainClose: { [weak self] in
+            self?.stopListening()
+            self?.currentHUD?.orderOut(nil)
+        }
+    )
     
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        // Prevent app from quitting when all normal windows close
-        NSApp.setActivationPolicy(.accessory)
+        NSApp.setActivationPolicy(.regular)
         
+        let state = AppState.shared
+        state.onSessionConfigurationChange = { [weak self] in self?.session.configurationChanged() }
+        state.onListeningToggleRequested = { [weak self] in self?.togglePauseHearing() }
+        state.onSessionStopRequested = { [weak self] in self?.session.stop() }
+        state.onSettingsRequested = { [weak self] in self?.openSettings() }
+        state.onSpeechPreferenceChange = { spoken in
+            GeminiLiveClient.shared.shouldSpeakAnswers = spoken
+            OpenAILiveClient.shared.shouldSpeakAnswers = spoken
+        }
+        session.$phase.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.updateStatusMenu() }
+        }.store(in: &subscriptions)
         setupMainMenu()
         setupStatusItem()
-        setupHUDWindow()
+        windows.showMainWindow()
         
         // Listen for authentication state changes
         AuthManager.shared.onAuthStateChanged = { [weak self] isAuthenticated in
-            self?.updateStatusMenu()
-            if isAuthenticated {
-                self?.setupAudioPipeline()
-            } else {
-                self?.audioConsentGranted = false
-                Task {
-                    await AudioManager.shared.stop()
-                    SpeechTranscriber.shared.stop()
-                    GeminiLiveClient.shared.stop()
-                    OpenAILiveClient.shared.stop()
-                }
+            let ownerChanged = AppState.shared.synchronizeAuthentication()
+            if ownerChanged || !isAuthenticated {
+                self?.windows.closeSettingsWindow()
+                self?.currentHUD?.orderOut(nil)
             }
-        }
-        
-        // Only start audio monitoring pipeline if user is already authenticated
-        if AuthManager.shared.isAuthenticated {
-            setupAudioPipeline()
+            if !isAuthenticated { self?.stopListening() }
+            self?.updateStatusMenu()
         }
         
         registerKeyboardShortcuts()
-        setupActiveNotificationObserver()
+    }
+
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !isTerminating else { return false }
+        windows.showMainWindow()
+        return true
     }
     
-    public func applicationWillTerminate(_ notification: Notification) {
-        Task {
-            await AudioManager.shared.stop()
-            SpeechTranscriber.shared.stop()
-            GeminiLiveClient.shared.stop()
-            OpenAILiveClient.shared.stop()
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        isTerminating = true
+        session.beginShutdown()
+        Task { @MainActor in
+            await session.waitUntilSettled()
+            sender.reply(toApplicationShouldTerminate: true)
         }
+        return .terminateLater
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        removeKeyboardMonitor()
+        stopListening()
     }
     
     // MARK: - Main Menu (Enables Cmd+C, Cmd+V, Cmd+X, Cmd+A in TextFields)
@@ -59,9 +106,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About MyCluely", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
+        let settings = appMenu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        settings.target = self
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "Hide MyCluely", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Quit MyCluely", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
+
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        let closeItem = fileMenu.addItem(withTitle: "Close", action: #selector(closeKeyWindow), keyEquivalent: "w")
+        closeItem.target = self
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
         
         // Edit Menu (Essential for paste, copy, cut, undo, select all)
         let editMenuItem = NSMenuItem()
@@ -76,6 +138,37 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
         
+        // Window Menu (Standard macOS Minimize and Navigation)
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.delegate = self
+        let minimize = windowMenu.addItem(withTitle: "Minimize", action: #selector(minimizeKeyWindow), keyEquivalent: "m")
+        minimize.target = self
+        let main = windowMenu.addItem(withTitle: "Show Main Window", action: #selector(showMainWindow), keyEquivalent: "1")
+        main.target = self
+        let toggleItem = NSMenuItem(
+            title: currentHUD?.isVisible == true ? "Minimize HUD" : "Show Floating HUD",
+            action: #selector(toggleHUD),
+            keyEquivalent: "H"
+        )
+        toggleItem.keyEquivalentModifierMask = [.command, .shift]
+        toggleItem.target = self
+        windowMenu.addItem(toggleItem)
+        windowMenuToggleHUDItem = toggleItem
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+        NSApp.windowsMenu = windowMenu
+
+        let sessionItem = NSMenuItem()
+        let sessionMenu = NSMenu(title: "Session")
+        let start = sessionMenu.addItem(withTitle: "Start / Pause / Resume", action: #selector(togglePauseHearing), keyEquivalent: "p")
+        start.keyEquivalentModifierMask = [.command, .shift]
+        start.target = self
+        let stop = sessionMenu.addItem(withTitle: "Stop Listening", action: #selector(stopListening), keyEquivalent: "")
+        stop.target = self
+        sessionItem.submenu = sessionMenu
+        mainMenu.insertItem(sessionItem, at: 3)
+
         NSApp.mainMenu = mainMenu
     }
     
@@ -84,44 +177,80 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.image = NSImage(systemSymbolName: "ear.and.waveform", accessibilityDescription: "MyCluely")
-            button.action = #selector(statusBarButtonClicked)
-            button.target = self
         }
+        statusMenu.delegate = self
+        item.menu = statusMenu
         self.statusItem = item
         updateStatusMenu()
     }
     
-    @objc private func statusBarButtonClicked() {
-        hudWindow?.toggleVisibility()
+    // MARK: - NSMenuDelegate
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === statusMenu {
+            updateStatusMenu()
+        } else {
+            windowMenuToggleHUDItem?.title = (currentHUD?.isVisible == true) ? "Minimize HUD" : "Show Floating HUD"
+        }
+    }
+
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard !isTerminating else { return false }
+        if menuItem.action == #selector(togglePauseHearing) {
+            return AuthManager.shared.isAuthenticated && session.phase != .starting && session.phase != .stopping
+        }
+        if menuItem.action == #selector(stopListening) {
+            return session.phase != .stopped && session.phase != .stopping
+        }
+        if menuItem.action == #selector(closeKeyWindow) {
+            return (NSApp.keyWindow is FloatingHUDWindow) || (NSApp.keyWindow?.styleMask.contains(.closable) == true)
+        }
+        if menuItem.action == #selector(minimizeKeyWindow) {
+            return (NSApp.keyWindow is FloatingHUDWindow)
+                || (NSApp.keyWindow?.styleMask.contains(.miniaturizable) == true)
+                || (currentHUD?.isVisible == true && NSApp.keyWindow == nil)
+        }
+        return true
     }
     
     private func updateStatusMenu() {
-        let menu = NSMenu()
+        let isHUDVisible = (currentHUD?.isVisible == true)
+        windowMenuToggleHUDItem?.title = isHUDVisible ? "Minimize HUD" : "Show Floating HUD"
+        statusMenu.removeAllItems()
         
         let titleItem = NSMenuItem(title: "MyCluely", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
-        menu.addItem(titleItem)
+        statusMenu.addItem(titleItem)
+        let main = NSMenuItem(title: "Show Main Window", action: #selector(showMainWindow), keyEquivalent: "1")
+        main.target = self
+        statusMenu.addItem(main)
         
         // Locked / Unauthenticated State
         guard AuthManager.shared.isAuthenticated else {
             let lockedItem = NSMenuItem(title: "🔒 Application Locked", action: nil, keyEquivalent: "")
             lockedItem.isEnabled = false
-            menu.addItem(lockedItem)
+            statusMenu.addItem(lockedItem)
             
-            menu.addItem(NSMenuItem.separator())
+            statusMenu.addItem(NSMenuItem.separator())
             
             let unlockItem = NSMenuItem(title: "Sign In / Unlock...", action: #selector(showUnlockHUD), keyEquivalent: "u")
             unlockItem.keyEquivalentModifierMask = [.command]
             unlockItem.target = self
-            menu.addItem(unlockItem)
+            statusMenu.addItem(unlockItem)
             
-            menu.addItem(NSMenuItem.separator())
+            let toggleHUDItem = NSMenuItem(
+                title: isHUDVisible ? "Minimize HUD" : "Show Floating HUD",
+                action: #selector(toggleHUD),
+                keyEquivalent: "h"
+            )
+            toggleHUDItem.keyEquivalentModifierMask = [.command, .shift]
+            toggleHUDItem.target = self
+            statusMenu.addItem(toggleHUDItem)
+
+            statusMenu.addItem(NSMenuItem.separator())
             
             let quitItem = NSMenuItem(title: "Quit MyCluely", action: #selector(quitApp), keyEquivalent: "q")
             quitItem.target = self
-            menu.addItem(quitItem)
-            
-            self.statusItem?.menu = menu
+            statusMenu.addItem(quitItem)
             return
         }
         
@@ -130,15 +259,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             let providerTag = user.authProvider == .google ? "Google" : "Email"
             let userItem = NSMenuItem(title: "👤 \(user.displayName) (\(providerTag))", action: nil, keyEquivalent: "")
             userItem.isEnabled = false
-            menu.addItem(userItem)
+            statusMenu.addItem(userItem)
         }
         
-        let statusTitle = !AppState.shared.isListening ? "Status: Stopped" : (AppState.shared.isPaused ? "Status: Paused" : "Status: Hearing Active")
+        let statusTitle: String
+        switch session.phase {
+        case .stopped: statusTitle = "Status: Stopped"
+        case .starting: statusTitle = "Status: Starting"
+        case .listening: statusTitle = "Status: Listening"
+        case .paused: statusTitle = "Status: Paused"
+        case .stopping: statusTitle = "Status: Stopping"
+        }
         let statusItem = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         statusItem.isEnabled = false
-        menu.addItem(statusItem)
+        statusMenu.addItem(statusItem)
         
-        menu.addItem(NSMenuItem.separator())
+        statusMenu.addItem(NSMenuItem.separator())
         
         let togglePauseItem = NSMenuItem(
             title: !AppState.shared.isListening ? "Start Hearing" : (AppState.shared.isPaused ? "Resume Hearing" : "Pause Hearing"),
@@ -147,39 +283,46 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         togglePauseItem.keyEquivalentModifierMask = [.command, .shift]
         togglePauseItem.target = self
-        menu.addItem(togglePauseItem)
+        statusMenu.addItem(togglePauseItem)
         
         let toggleHUDItem = NSMenuItem(
-            title: "Toggle Floating HUD",
+            title: isHUDVisible ? "Minimize HUD" : "Show Floating HUD",
             action: #selector(toggleHUD),
             keyEquivalent: "h"
         )
         toggleHUDItem.keyEquivalentModifierMask = [.command, .shift]
         toggleHUDItem.target = self
-        menu.addItem(toggleHUDItem)
+        statusMenu.addItem(toggleHUDItem)
         
-        menu.addItem(NSMenuItem.separator())
+        let stop = NSMenuItem(title: "Stop Listening", action: #selector(stopListening), keyEquivalent: "")
+        stop.target = self
+        statusMenu.addItem(stop)
+
+        statusMenu.addItem(NSMenuItem.separator())
         
         let settingsItem = NSMenuItem(title: "Settings...", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
-        menu.addItem(settingsItem)
+        statusMenu.addItem(settingsItem)
         
         let signOutItem = NSMenuItem(title: "Sign Out", action: #selector(handleSignOut), keyEquivalent: "")
         signOutItem.target = self
-        menu.addItem(signOutItem)
+        statusMenu.addItem(signOutItem)
         
-        menu.addItem(NSMenuItem.separator())
+        statusMenu.addItem(NSMenuItem.separator())
         
         let quitItem = NSMenuItem(title: "Quit MyCluely", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
-        menu.addItem(quitItem)
-        
-        self.statusItem?.menu = menu
+        statusMenu.addItem(quitItem)
     }
     
     @objc private func showUnlockHUD() {
-        NSApp.activate(ignoringOtherApps: true)
-        hudWindow?.makeKeyAndOrderFront(nil)
+        windows.showMainWindow()
+        updateStatusMenu()
+    }
+
+    @objc private func showMainWindow() {
+        guard !isTerminating else { return }
+        windows.showMainWindow()
     }
     
     @objc private func handleSignOut() {
@@ -188,146 +331,168 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     @objc private func togglePauseHearing() {
-        guard AppState.shared.isListening else {
-            setupAudioPipeline()
-            return
+        guard !isTerminating else { return }
+        guard AuthManager.shared.isAuthenticated else { windows.showMainWindow(); return }
+        switch session.phase {
+        case .stopped: session.start()
+        case .listening, .paused: session.togglePause()
+        case .starting, .stopping: return
         }
-        guard AuthManager.shared.isAuthenticated else { return }
-        AppState.shared.togglePause()
         updateStatusMenu()
     }
     
     @objc private func toggleHUD() {
-        hudWindow?.toggleVisibility()
+        guard !isTerminating else { return }
+        if hudWindow == nil { hudWindow = FloatingHUDWindow(appState: .shared) }
+        currentHUD?.toggleVisibility()
+        updateStatusMenu()
+    }
+
+    @objc private func minimizeHUD() {
+        currentHUD?.minimizeWindow()
+        updateStatusMenu()
+    }
+
+    @objc private func minimizeKeyWindow() {
+        if let hud = NSApp.keyWindow as? FloatingHUDWindow {
+            hud.minimizeWindow()
+        } else if let keyWindow = NSApp.keyWindow, keyWindow.styleMask.contains(.miniaturizable) {
+            keyWindow.performMiniaturize(nil)
+        } else if let hud = currentHUD, hud.isVisible {
+            hud.minimizeWindow()
+        }
+        updateStatusMenu()
+    }
+
+    @objc private func closeKeyWindow() {
+        if let hud = NSApp.keyWindow as? FloatingHUDWindow {
+            hud.minimizeWindow()
+            updateStatusMenu()
+        } else if let keyWindow = NSApp.keyWindow, keyWindow.styleMask.contains(.closable) {
+            keyWindow.performClose(nil)
+        }
+    }
+
+    @objc private func stopListening() {
+        session.stop()
+        updateStatusMenu()
     }
     
     @objc private func openSettings() {
+        guard !isTerminating else { return }
         guard AuthManager.shared.isAuthenticated else {
             showUnlockHUD()
             return
         }
-        NSApp.activate(ignoringOtherApps: true)
-        hudWindow?.makeKeyAndOrderFront(nil)
-        AppState.shared.showSettings = true
+        windows.showSettingsWindow()
+        updateStatusMenu()
     }
     
     @objc private func quitApp() {
         NSApp.terminate(nil)
     }
     
-    // MARK: - HUD Window
-    private func setupHUDWindow() {
-        let window = FloatingHUDWindow()
-        window.makeKeyAndOrderFront(nil)
-        self.hudWindow = window
-    }
-    
-    // MARK: - Audio & Speech Pipeline
-    private func setupAudioPipeline() {
-        guard AuthManager.shared.isAuthenticated else { return }
-        if !audioConsentGranted {
-            let alert = NSAlert()
-            alert.messageText = "Start listening with MyCluely?"
-            alert.informativeText = "MyCluely captures your selected microphone or system audio. Cloud Live sends audio to your selected Gemini or OpenAI provider. Local STT transcribes on-device and sends detected questions to Gemini. Obtain consent from everyone whose speech you capture. Pause stops forwarding new audio; sign out stops capture."
-            alert.addButton(withTitle: "Start Listening")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else {
-                AppState.shared.permissionMessage = "Listening is stopped. Choose Start Hearing from the menu when ready."
-                updateStatusMenu()
-                return
-            }
-            audioConsentGranted = true
-        }
-        let sessionID = AuthManager.shared.sessionID
-        // Route audio buffer stream directly to active engine
-        AudioManager.shared.onAudioBuffer = { buffer in
-            guard AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else { return }
-            if AppState.shared.answeringMode == .liveStreaming {
-                switch AppState.shared.aiProvider {
-                case .gemini:
-                    if GeminiLiveClient.shared.isActive {
-                        GeminiLiveClient.shared.appendAudioBuffer(buffer)
-                    }
-                case .openAI:
-                    if OpenAILiveClient.shared.isActive {
-                        OpenAILiveClient.shared.appendAudioBuffer(buffer)
-                    }
-                }
-            } else {
-                SpeechTranscriber.shared.appendAudioBuffer(buffer)
-            }
-        }
-        
-        Task {
-            // Request Speech Recognition Authorization if not determined
-            if AppState.shared.answeringMode == .localSTT && SFSpeechRecognizer.authorizationStatus() == .notDetermined {
-                _ = await SpeechTranscriber.requestAuthorization()
-            }
-            
-            guard AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else { return }
-            // Start appropriate engine according to answeringMode and aiProvider
-            if AppState.shared.answeringMode == .liveStreaming {
-                switch AppState.shared.aiProvider {
-                case .gemini:
-                    GeminiLiveClient.shared.start()
-                case .openAI:
-                    OpenAILiveClient.shared.start()
-                }
-            } else {
-                SpeechTranscriber.shared.start()
-            }
-            
-            // Start Audio Manager
-            do {
-                try await AudioManager.shared.start(source: AppState.shared.audioSource)
-                guard AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == sessionID else {
-                    await AudioManager.shared.stop()
-                    return
-                }
-                AppState.shared.permissionMessage = nil
-                updateStatusMenu()
-            } catch {
-                print("[AppDelegate] Audio capture start error (details omitted)")
-                AppState.shared.permissionMessage = "Permission needed: Enable MyCluely in System Settings > Privacy & Security > Screen & System Audio Recording."
-            }
+    // MARK: - Global & Local Keyboard Shortcuts
+    fileprivate func handleGlobalHotKey(id: UInt32) {
+        let now = ProcessInfo.processInfo.systemUptime
+        switch id {
+        case pauseHotKeyIdentifier:
+            lastGlobalPauseHotKeyUptime = now
+            togglePauseHearing()
+        case hudHotKeyIdentifier:
+            lastGlobalHUDHotKeyUptime = now
+            toggleHUD()
+        default:
+            break
         }
     }
-    
-    // Auto-reconnect when user returns to app
-    private func setupActiveNotificationObserver() {
-        NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
+
+    private func registerGlobalHotKeys() {
+        var eventSpec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let callback: EventHandlerUPP = { _, event, _ in
+            guard let event else { return OSStatus(eventNotHandledErr) }
+            var hotKeyID = EventHotKeyID()
+            let status = GetEventParameter(
+                event,
+                EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID),
+                nil,
+                MemoryLayout<EventHotKeyID>.size,
+                nil,
+                &hotKeyID
+            )
+            guard status == noErr, hotKeyID.signature == hotKeySignature else {
+                return OSStatus(eventNotHandledErr)
+            }
+            let identifier = hotKeyID.id
             Task { @MainActor in
-                guard AuthManager.shared.isAuthenticated, self.audioConsentGranted else { return }
-                if !AppState.shared.isListening {
-                    do {
-                        try await AudioManager.shared.start(source: AppState.shared.audioSource)
-                        AppState.shared.permissionMessage = nil
-                    } catch {
-                        // Retain message if still failing
-                    }
-                }
+                (NSApp.delegate as? AppDelegate)?.handleGlobalHotKey(id: identifier)
             }
+            return noErr
+        }
+        if InstallEventHandler(GetApplicationEventTarget(), callback, 1, &eventSpec, nil, &hotKeyEventHandler) == noErr {
+            let modifiers = UInt32(cmdKey | shiftKey)
+            let pauseID = EventHotKeyID(signature: hotKeySignature, id: pauseHotKeyIdentifier)
+            _ = RegisterEventHotKey(UInt32(kVK_ANSI_P), modifiers, pauseID, GetApplicationEventTarget(), 0, &pauseHotKeyRef)
+            let hudID = EventHotKeyID(signature: hotKeySignature, id: hudHotKeyIdentifier)
+            _ = RegisterEventHotKey(UInt32(kVK_ANSI_H), modifiers, hudID, GetApplicationEventTarget(), 0, &hudHotKeyRef)
         }
     }
-    
-    // MARK: - Local Monitor for Global Shortcuts
+
     private func registerKeyboardShortcuts() {
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            // Cmd + Shift + P: Toggle pause
-            if event.modifierFlags.contains([.command, .shift]) && event.charactersIgnoringModifiers == "P" {
-                self?.togglePauseHearing()
+        removeKeyboardMonitor()
+        registerGlobalHotKeys()
+        keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            let now = ProcessInfo.processInfo.systemUptime
+            // Cmd + Shift + P: Toggle pause (skip if already handled by Carbon global hotkey)
+            if modifiers == [.command, .shift] && key == "p" {
+                if let self, now - self.lastGlobalPauseHotKeyUptime >= 0.15 {
+                    self.togglePauseHearing()
+                }
                 return nil
             }
-            // Cmd + Shift + H: Toggle HUD
-            if event.modifierFlags.contains([.command, .shift]) && event.charactersIgnoringModifiers == "H" {
-                self?.toggleHUD()
+            // Cmd + Shift + H: Toggle HUD (skip if already handled by Carbon global hotkey)
+            if modifiers == [.command, .shift] && key == "h" {
+                if let self, now - self.lastGlobalHUDHotKeyUptime >= 0.15 {
+                    self.toggleHUD()
+                }
+                return nil
+            }
+            // Cmd + M: Hide a HUD; standard windows use their native menu command.
+            if modifiers == [.command] && key == "m" && NSApp.keyWindow is FloatingHUDWindow {
+                self?.minimizeKeyWindow()
+                return nil
+            }
+            // Cmd + W: Hide a HUD without closing the main window or stopping the active session.
+            if modifiers == [.command] && key == "w" && NSApp.keyWindow is FloatingHUDWindow {
+                self?.closeKeyWindow()
                 return nil
             }
             return event
+        }
+    }
+
+    private func removeKeyboardMonitor() {
+        if let keyboardMonitor {
+            NSEvent.removeMonitor(keyboardMonitor)
+            self.keyboardMonitor = nil
+        }
+        if let pauseHotKeyRef {
+            _ = UnregisterEventHotKey(pauseHotKeyRef)
+            self.pauseHotKeyRef = nil
+        }
+        if let hudHotKeyRef {
+            _ = UnregisterEventHotKey(hudHotKeyRef)
+            self.hudHotKeyRef = nil
+        }
+        if let hotKeyEventHandler {
+            _ = RemoveEventHandler(hotKeyEventHandler)
+            self.hotKeyEventHandler = nil
         }
     }
 }

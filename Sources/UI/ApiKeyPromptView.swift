@@ -1,9 +1,11 @@
 import SwiftUI
 import AppKit
 
+@MainActor
 public struct ApiKeyPromptView: View {
     @ObservedObject var appState: AppState
-    @ObservedObject var authManager: AuthManager = .shared
+    @ObservedObject var authManager: AuthManager
+    private let showsHUDControls: Bool
     
     @State private var selectedProvider: AIProvider
     @State private var inputKey: String = ""
@@ -11,9 +13,11 @@ public struct ApiKeyPromptView: View {
     @State private var pasteFeedback: Bool = false
     @State private var errorMessage: String? = nil
     
-    public init(appState: AppState) {
+    public init(appState: AppState, showsHUDControls: Bool = true) {
         self.appState = appState
-        _selectedProvider = State(initialValue: appState.aiProvider)
+        self.authManager = appState.authManager
+        self.showsHUDControls = showsHUDControls
+        _selectedProvider = State(initialValue: appState.requiredAPIKeyProvider)
     }
     
     public var body: some View {
@@ -22,7 +26,14 @@ public struct ApiKeyPromptView: View {
             headerSection
             
             // Provider Selection Segment
-            providerSelectionSection
+            if appState.answeringMode == .localSTT && appState.aiProvider != .openRouter {
+                Text("Local STT sends detected questions to Gemini. Save a Gemini API key to enable answers.")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                providerSelectionSection
+            }
             
             // Error Message
             if let error = errorMessage {
@@ -54,53 +65,60 @@ public struct ApiKeyPromptView: View {
         .onAppear {
             syncInputKeyForProvider()
         }
+        .onChange(of: appState.requiredAPIKeyProvider) { _, provider in
+            selectedProvider = provider
+            errorMessage = nil
+            syncInputKeyForProvider()
+        }
     }
     
     // MARK: - Header
     
     private var headerSection: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: selectedProvider == .gemini
-                                ? [Color.cyan.opacity(0.3), Theme.accentColor.opacity(0.2)]
-                                : [Color.green.opacity(0.3), Color.blue.opacity(0.2)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: headerGradientColors,
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
                         )
-                    )
-                    .frame(width: 36, height: 36)
+                        .frame(width: 26, height: 26)
+
+                    Image(systemName: selectedProvider.iconName)
+                        .font(.system(size: 13))
+                        .foregroundColor(providerAccentColor)
+                }
                 
-                Image(systemName: selectedProvider.iconName)
-                    .font(.system(size: 16))
-                    .foregroundColor(selectedProvider == .gemini ? Color.cyan : Color.green)
-            }
-            
-            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(selectedProvider == .gemini ? "Activate Gemini Live" : "Activate OpenAI Live")
+                    Text(headerTitle)
+                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         .font(.system(size: 13.5, weight: .bold, design: .rounded))
                         .foregroundColor(.primary)
                     
-                    Text(selectedProvider.shortName)
+                    Text((appState.answeringMode == .localSTT && selectedProvider != .openRouter) ? "Local STT" : selectedProvider.shortName)
+                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         .font(.system(size: 8.5, weight: .black))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
-                        .background(selectedProvider == .gemini ? Color.cyan.opacity(0.18) : Color.green.opacity(0.18))
-                        .foregroundColor(selectedProvider == .gemini ? Color.cyan : Color.green)
+                        .background(providerAccentColor.opacity(0.18))
+                        .foregroundColor(providerAccentColor)
                         .cornerRadius(4)
                 }
                 
-                let userName = authManager.currentUser?.displayName ?? "User"
-                Text("Welcome, \(userName). Paste your \(selectedProvider == .gemini ? "Gemini" : "OpenAI") API key to start real-time monitoring.")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                    .lineLimit(2)
+                Spacer()
+
+                if showsHUDControls { HUDMinimizeButton() }
             }
             
-            Spacer()
+            Text("Save your API key. Then choose Start Listening.")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+                .lineLimit(2)
+                .padding(.leading, 34)
         }
     }
     
@@ -121,8 +139,10 @@ public struct ApiKeyPromptView: View {
                     HStack(spacing: 5) {
                         Image(systemName: provider.iconName)
                             .font(.system(size: 10.5))
-                        Text(provider.rawValue)
+                        Text(provider.shortName)
                             .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
@@ -144,19 +164,24 @@ public struct ApiKeyPromptView: View {
     private var inputSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(selectedProvider == .gemini ? "GEMINI API KEY" : "OPENAI API KEY")
+                Text(keyLabelTitle)
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundColor(.secondary)
                     .tracking(0.5)
                 
                 Spacer()
                 
-                if selectedProvider == .gemini {
+                switch selectedProvider {
+                case .gemini:
                     Link("Get Free API Key ↗", destination: URL(string: "https://aistudio.google.com/app/apikey")!)
                         .font(.system(size: 9.5, weight: .medium))
                         .foregroundColor(Theme.accentColor)
-                } else {
+                case .openAI:
                     Link("Get OpenAI Key ↗", destination: URL(string: "https://platform.openai.com/api-keys")!)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(Theme.accentColor)
+                case .openRouter:
+                    Link("Get OpenRouter Key ↗", destination: URL(string: "https://openrouter.ai/keys")!)
                         .font(.system(size: 9.5, weight: .medium))
                         .foregroundColor(Theme.accentColor)
                 }
@@ -167,8 +192,8 @@ public struct ApiKeyPromptView: View {
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                 
-                let placeholder = selectedProvider == .gemini ? "AIzaSy..." : "sk-..."
-                let securePlaceholder = selectedProvider == .gemini ? "Paste your Gemini API key here..." : "Paste your OpenAI API key here..."
+                let placeholder = keyPlaceholder
+                let securePlaceholder = keySecurePlaceholder
                 
                 if showKey {
                     TextField(placeholder, text: $inputKey)
@@ -222,7 +247,7 @@ public struct ApiKeyPromptView: View {
             HStack(spacing: 6) {
                 Image(systemName: selectedProvider.iconName)
                     .font(.system(size: 11))
-                Text("Save & Activate MyCluely (\(selectedProvider.shortName))")
+                Text("Save API Key")
                     .font(.system(size: 12, weight: .semibold))
             }
             .frame(maxWidth: .infinity)
@@ -271,13 +296,66 @@ public struct ApiKeyPromptView: View {
         .padding(.top, 2)
     }
     
+    // MARK: - Provider Helpers
+
+    private var headerGradientColors: [Color] {
+        switch selectedProvider {
+        case .gemini: return [Color.cyan.opacity(0.3), Theme.accentColor.opacity(0.2)]
+        case .openAI: return [Color.green.opacity(0.3), Color.blue.opacity(0.2)]
+        case .openRouter: return [Color.orange.opacity(0.3), Theme.accentColor.opacity(0.2)]
+        }
+    }
+
+    private var providerAccentColor: Color {
+        switch selectedProvider {
+        case .gemini: return Color.cyan
+        case .openAI: return Color.green
+        case .openRouter: return Color.orange
+        }
+    }
+
+    private var headerTitle: String {
+        switch selectedProvider {
+        case .gemini: return "Add Gemini API Key"
+        case .openAI: return "Add OpenAI API Key"
+        case .openRouter: return "Add OpenRouter API Key"
+        }
+    }
+
+    private var keyLabelTitle: String {
+        switch selectedProvider {
+        case .gemini: return "GEMINI API KEY"
+        case .openAI: return "OPENAI API KEY"
+        case .openRouter: return "OPENROUTER API KEY"
+        }
+    }
+
+    private var keyPlaceholder: String {
+        switch selectedProvider {
+        case .gemini: return "AIzaSy..."
+        case .openAI: return "sk-..."
+        case .openRouter: return "sk-or-v1-..."
+        }
+    }
+
+    private var keySecurePlaceholder: String {
+        switch selectedProvider {
+        case .gemini: return "Paste your Gemini API key here..."
+        case .openAI: return "Paste your OpenAI API key here..."
+        case .openRouter: return "Paste your OpenRouter API key here..."
+        }
+    }
+
     // MARK: - Actions
     
     private func syncInputKeyForProvider() {
-        if selectedProvider == .gemini {
+        switch selectedProvider {
+        case .gemini:
             inputKey = authManager.currentUser?.geminiApiKey ?? appState.apiKey
-        } else {
+        case .openAI:
             inputKey = authManager.currentUser?.openaiApiKey ?? appState.openAIApiKey
+        case .openRouter:
+            inputKey = authManager.currentUser?.openRouterApiKey ?? appState.openRouterApiKey
         }
     }
     
@@ -285,25 +363,28 @@ public struct ApiKeyPromptView: View {
         errorMessage = nil
         let trimmed = inputKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            errorMessage = "Please paste a valid \(selectedProvider == .gemini ? "Gemini" : "OpenAI") API key to proceed."
+            errorMessage = "Please paste a valid \(selectedProvider.shortName) API key to proceed."
             return
         }
         
         do {
-          try withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-            appState.aiProvider = selectedProvider
-            if selectedProvider == .gemini {
+            let provider = (appState.answeringMode == .localSTT && selectedProvider != .openRouter)
+                ? AIProvider.gemini
+                : selectedProvider
+            switch provider {
+            case .gemini:
                 try authManager.saveGeminiApiKey(trimmed)
-                if appState.answeringMode == .liveStreaming {
-                    GeminiLiveClient.shared.restart()
-                }
-            } else {
+                appState.apiKey = trimmed
+            case .openAI:
                 try authManager.saveOpenAIApiKey(trimmed)
-                if appState.answeringMode == .liveStreaming {
-                    OpenAILiveClient.shared.restart()
-                }
+                appState.openAIApiKey = trimmed
+            case .openRouter:
+                try authManager.saveOpenRouterApiKey(trimmed)
+                appState.openRouterApiKey = trimmed
             }
-          }
+            if appState.answeringMode == .liveStreaming || provider == .openRouter {
+                appState.aiProvider = provider
+            }
         } catch {
             errorMessage = error.localizedDescription
         }

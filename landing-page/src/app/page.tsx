@@ -10,9 +10,9 @@ import Footer from "@/components/Footer";
 
 export default function Home() {
   return (
-    <>
+    <div id="top">
       <Navbar />
-      <main>
+      <main id="main-content">
         <Hero />
         <Features />
         <HowItWorks />
@@ -22,6 +22,6 @@ export default function Home() {
         <CTA />
       </main>
       <Footer />
-    </>
+    </div>
   );
 }

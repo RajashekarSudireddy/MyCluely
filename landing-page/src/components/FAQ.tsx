@@ -5,44 +5,44 @@ import SectionHead from "./SectionHead";
 
 const faqs = [
   {
-    question: "Do I need a Gemini API key?",
+    question: "Do I need an account and my own API key?",
     answer:
-      "Yes — on the Free plan, you bring your own Google Gemini API key (available for free at Google AI Studio). On Pro and Team plans, we provide a managed key so you don't need to worry about it.",
+      "Yes. MyCluely protects access with a local account vault — either email and password hashed locally via PBKDF2-HMAC-SHA256 (600,000 iterations) or Google OAuth 2.0 PKCE using your own Google Cloud OAuth Client ID. You bring your own Google Gemini or OpenAI API key, which is isolated per account inside macOS Keychain (WhenUnlockedThisDeviceOnly).",
   },
   {
-    question: "Which macOS versions are supported?",
+    question: "Which macOS versions and hardware are supported?",
     answer:
-      "MyCluely requires macOS 14.0 (Sonoma) or newer. It uses native Apple frameworks like ScreenCaptureKit and AVAudioEngine that are available on modern macOS versions.",
+      "MyCluely targets macOS 14.0 (Sonoma) or newer on Apple Silicon (arm64-apple-macos14.0), linking directly against native AppKit, SwiftUI, AVAudioEngine, ScreenCaptureKit, Speech, and CryptoKit.",
   },
   {
-    question: "How does System Audio capture work?",
+    question: "How does System + Mic audio capture work without virtual drivers?",
     answer:
-      "MyCluely uses Apple's native ScreenCaptureKit to tap into system-wide audio output. This captures audio from Zoom, Google Meet, YouTube, Spotify, and any other app — no virtual audio drivers like BlackHole or Soundflower needed.",
+      "SystemAudioCapture uses Apple's native ScreenCaptureKit (SCStream) to capture system output from Zoom, Google Meet, browsers, or media players without BlackHole or kernel extensions. MicrophoneCapture taps AVAudioEngine with hardware route-change recovery, and AudioManager mixes both streams in real time at 1.0x 16kHz mono Float32.",
   },
   {
-    question: "Is my audio data sent to the cloud?",
+    question: "Is my audio or transcript data sent to the cloud?",
     answer:
-      "In the default 24/7 Cloud Live mode, raw audio is streamed over an encrypted WebSocket to the selected Gemini Live or OpenAI Realtime provider for processing. That provider's terms apply. In Local STT mode, transcription requires on-device Apple Speech support, and detected question text is sent to Gemini's REST API.",
+      "In Cloud Live mode, 16kHz/24kHz PCM audio streams directly over TLS WebSockets to Google Gemini Live or OpenAI Live under your own API key. In Local STT mode, transcription runs on-device via Apple SFSpeechRecognizer, and only detected questions (plus bounded recent transcript context) are sent to Gemini 3.8 REST. Session Q&A history (capped at 30 items) stays in memory and clears on sign-out or account switch.",
   },
   {
-    question: "How is the app so small (2.3 MB)?",
+    question: "How do the Main Workspace, Settings Window, and Floating HUD fit together?",
     answer:
-      "MyCluely is built entirely in Swift 6 using native Apple frameworks (AppKit, SwiftUI, AVFoundation, ScreenCaptureKit). There's no Electron, no embedded browser engine, no heavy runtimes — just compiled native code that interfaces directly with macOS system APIs.",
+      "MyCluely runs as a regular Dock application with a resizable 1020×720 Main Workspace (⌘1), an independent scrollable 420×640 Settings window (⌘,), and an optional non-activating Floating HUD (440pt full / 340pt pill). Closing the main window stops active capture while keeping the app available; minimizing preserves the active session.",
   },
   {
-    question: "Can I use MyCluely during Zoom / Google Meet calls?",
+    question: "Do keyboard shortcuts work while I am focused in Zoom or Google Meet?",
     answer:
-      "Absolutely. Select 'System Audio' or 'System + Mic' to capture meeting audio. MyCluely's floating HUD stays on top of full-screen apps, so you can see AI answers while in your meeting without switching windows.",
+      "Yes for session and HUD control: MyCluely registers Carbon global hotkeys for ⌘⇧H (show or minimize the Floating HUD) and ⌘⇧P (start, pause, or resume listening) without requiring Accessibility TCC permissions, alongside standard ⌘1, ⌘,, ⌘M, ⌘W, and ⌘Q shortcuts when MyCluely is active.",
   },
   {
-    question: "What happens if my internet connection drops?",
+    question: "Which AI models and automatic fallbacks are built in?",
     answer:
-      "MyCluely has built-in 24/7 resilience. If the WebSocket connection drops, it automatically reconnects with exponential backoff (1.5s to 8.0s). It also handles Gemini's server-side session rotation (goAway signals) seamlessly.",
+      "Cloud Live supports Gemini 3.8 Live (gemini-3.8-live and gemini-3.8-live-extended-thinking with a 2,048-token thinking budget) and OpenAI Live (gpt-live-1.1 with automatic fallback to gpt-realtime-2.1). Local STT + REST uses a three-tier Gemini 3.8 cascade: gemini-3.8-flash → gemini-3.8-flash-lite → gemini-3.8-pro.",
   },
   {
-    question: "Is there a Windows or Linux version?",
+    question: "How is the signed app bundle ~4.4 MB instead of hundreds of megabytes?",
     answer:
-      "MyCluely is currently macOS-only, built with native Apple frameworks. Windows and Linux versions are on the roadmap.",
+      "MyCluely is written in pure Swift 6 and compiled directly via swiftc -O without Electron, Chromium webviews, or third-party SDK dependencies — producing a ~4.4 MB ad-hoc signed MyCluely.app with Hardened Runtime and a 1.7 MB MyCluely.zip archive.",
   },
 ];
 
@@ -60,6 +60,7 @@ export default function FAQ() {
             return (
               <div key={faq.question} className="border-t border-hairline">
                 <button
+                  type="button"
                   onClick={() => setOpenIndex(open ? null : index)}
                   className="w-full grid grid-cols-[48px_minmax(0,1fr)_24px] items-baseline gap-4 py-5 text-left"
                   aria-expanded={open}

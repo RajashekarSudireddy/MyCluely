@@ -5,29 +5,69 @@ import Combine
 @MainActor
 public final class AuthManager: ObservableObject {
     public static let shared = AuthManager()
-    
+
     @Published public var currentUser: UserProfile?
     @Published public var isAuthenticated: Bool = false
     @Published public var isLoading: Bool = false
     @Published public var errorMessage: String? = nil
     @Published public var showGoogleSheet: Bool = false
-    
+    @Published public private(set) var firebaseSession: FirebaseAuthSession?
+
     public var onAuthStateChanged: ((Bool) -> Void)?
-    
+
     public private(set) var sessionID = UUID()
+
+    public var isFirebaseConfigured: Bool { firebaseBackend != nil }
 
     private let storage: AuthStorage
     private let updatesAppState: Bool
-    
-    public init(storage: AuthStorage = .shared, updatesAppState: Bool = true) {
+    private let firebaseBackend: (any FirebaseBackendClient)?
+    private weak var boundAppState: AppState?
+    private var targetAppState: AppState { boundAppState ?? AppState.shared }
+    private var cloudSyncTask: Task<Void, Never>?
+    private var lastKnownCreatedAt: Date?
+    private var lastKnownSettings: SyncedUserSettings?
+
+    internal func bindAppState(_ appState: AppState) {
+        if boundAppState == nil {
+            boundAppState = appState
+        }
+    }
+
+    public convenience init() {
+        self.init(
+            storage: .shared,
+            updatesAppState: true,
+            firebaseBackend: FirebaseRESTBackendService.fromDefaultConfig()
+        )
+    }
+
+    public init(
+        storage: AuthStorage = .shared,
+        updatesAppState: Bool = true,
+        firebaseBackend: (any FirebaseBackendClient)? = nil
+    ) {
         self.storage = storage
         self.updatesAppState = updatesAppState
+        self.firebaseBackend = firebaseBackend
         do {
             if let email = try storage.getActiveSessionEmail(),
-               let account = try storage.getAccount(byEmail: email) {
+               var account = try storage.getAccount(byEmail: email) {
+                if firebaseBackend != nil {
+                    if account.geminiApiKey != nil || account.openaiApiKey != nil || account.openRouterApiKey != nil || account.passwordHash != nil || account.salt != nil {
+                        account.geminiApiKey = nil
+                        account.openaiApiKey = nil
+                        account.openRouterApiKey = nil
+                        account.passwordHash = nil
+                        account.salt = nil
+                        try? storage.saveAccount(account)
+                    }
+                }
                 self.currentUser = account.toProfile()
                 self.isAuthenticated = true
                 self.sessionID = UUID()
+                self.lastKnownCreatedAt = account.createdAt
+                self.firebaseSession = try? storage.getFirebaseSession()
             }
         } catch {
             self.errorMessage = CredentialStorageError.unavailable.localizedDescription
@@ -43,42 +83,20 @@ public final class AuthManager: ObservableObject {
         case .openAI:
             let key = currentUser?.openaiApiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return key.isEmpty
-        }
-    }
-    
-    public var needsApiKey: Bool {
-        guard isAuthenticated else { return false }
-        let providerRaw = UserDefaults.standard.string(forKey: "mycluely_ai_provider")
-        let provider = providerRaw.flatMap { AIProvider(rawValue: $0) } ?? .gemini
-        return needsApiKey(for: provider)
-    }
-    
-    // MARK: - Session Restoration
-    
-    public func restoreSession() {
-        do {
-            guard let email = try storage.getActiveSessionEmail(),
-                  let account = try storage.getAccount(byEmail: email) else {
-                currentUser = nil
-                isAuthenticated = false
-                return
-            }
-            currentUser = account.toProfile()
-            isAuthenticated = true
-            sessionID = UUID()
-            if updatesAppState {
-                AppState.shared.apiKey = account.geminiApiKey ?? ""
-                AppState.shared.openAIApiKey = account.openaiApiKey ?? ""
-            }
-        } catch {
-            currentUser = nil
-            isAuthenticated = false
-            errorMessage = CredentialStorageError.unavailable.localizedDescription
+        case .openRouter:
+            let key = currentUser?.openRouterApiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return key.isEmpty
         }
     }
 
+    public var googleClientID: String { storage.getGoogleClientId() }
+
+    public func saveGoogleClientID(_ value: String) {
+        storage.saveGoogleClientId(value)
+    }
+
     // MARK: - Email / Password Sign Up
-    
+
     public func signUpWithEmail(
         email: String,
         password: String,
@@ -88,44 +106,80 @@ public final class AuthManager: ObservableObject {
         self.errorMessage = nil
         self.isLoading = true
         defer { self.isLoading = false }
-        
+
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        
+
         guard !trimmedEmail.isEmpty, !password.isEmpty else {
             let error = AuthError.emptyFields
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
+
         guard isValidEmail(trimmedEmail) else {
             let error = AuthError.invalidEmail
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
+
         guard password.count >= 12 else {
             let error = AuthError.passwordTooShort
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
+
         guard password == confirmPassword else {
             let error = AuthError.passwordMismatch
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
+
+        if let backend = firebaseBackend {
+            do {
+                let effectiveName = trimmedName.isEmpty
+                    ? (trimmedEmail.components(separatedBy: "@").first ?? "User")
+                    : trimmedName
+                let session = try await backend.signUp(
+                    email: trimmedEmail,
+                    password: password,
+                    displayName: effectiveName
+                )
+                try await completeFirebaseSignIn(
+                    session: session,
+                    backend: backend,
+                    localAccountOverride: nil,
+                    googleSubjectId: nil
+                )
+            } catch let error as AuthError {
+                self.errorMessage = error.localizedDescription
+                throw error
+            } catch {
+                self.errorMessage = error.localizedDescription
+                throw error
+            }
+            return
+        }
+
         if try storage.getAccount(byEmail: trimmedEmail) != nil {
             let error = AuthError.userAlreadyExists
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
-        // Generate cryptographic salt and hash
-        let salt = try storage.generateSalt()
-        let hash = try storage.hashPassword(password, salt: salt)
-        
+
+        // Derive cryptographic salt and PBKDF2 hash off the main actor so UI stays responsive.
+        let storageRef = self.storage
+        let (salt, hash) = try await Task.detached(priority: .userInitiated) {
+            let generatedSalt = try storageRef.generateSalt()
+            let derivedHash = try storageRef.hashPassword(password, salt: generatedSalt)
+            return (generatedSalt, derivedHash)
+        }.value
+
+        if try storage.getAccount(byEmail: trimmedEmail) != nil {
+            let error = AuthError.userAlreadyExists
+            self.errorMessage = error.localizedDescription
+            throw error
+        }
+
         let newAccount = StoredUserAccount(
             email: trimmedEmail,
             displayName: trimmedName.isEmpty ? trimmedEmail.components(separatedBy: "@").first ?? "User" : trimmedName,
@@ -133,99 +187,193 @@ public final class AuthManager: ObservableObject {
             passwordHash: hash,
             salt: salt
         )
-        
+
         try storage.saveAccount(newAccount)
         try storage.saveActiveSession(email: trimmedEmail)
-        
-        let profile = newAccount.toProfile()
-        self.currentUser = profile
-        self.isAuthenticated = true
-        self.sessionID = UUID()
-        self.errorMessage = nil
-        self.onAuthStateChanged?(true)
+        finalizeLocalAuthentication(with: newAccount, firebaseSession: nil)
     }
-    
+
     // MARK: - Email / Password Sign In
-    
+
     public func signInWithEmail(email: String, password: String) async throws {
         self.errorMessage = nil
         self.isLoading = true
         defer { self.isLoading = false }
-        
+
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        
+
         guard !trimmedEmail.isEmpty, !password.isEmpty else {
             let error = AuthError.emptyFields
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
+
         guard isValidEmail(trimmedEmail) else {
             let error = AuthError.invalidEmail
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
+
+        if let backend = firebaseBackend {
+            do {
+                let session = try await backend.signIn(email: trimmedEmail, password: password)
+                let existingLocal = try? storage.getAccount(byEmail: session.email)
+                try await completeFirebaseSignIn(
+                    session: session,
+                    backend: backend,
+                    localAccountOverride: existingLocal,
+                    googleSubjectId: nil
+                )
+            } catch let error as AuthError {
+                self.errorMessage = error.localizedDescription
+                throw error
+            } catch {
+                self.errorMessage = error.localizedDescription
+                throw error
+            }
+            return
+        }
+
         guard var account = try storage.getAccount(byEmail: trimmedEmail) else {
             let error = AuthError.userNotFound
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
+
         if account.authProvider == .google && account.passwordHash == nil {
             let error = AuthError.googleAuthFailed("This account is registered with Google. Please use 'Continue with Google'.")
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
+
         guard let salt = account.salt, let expectedHash = account.passwordHash else {
             let error = AuthError.incorrectPassword
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
-        guard try storage.verifyPassword(password, salt: salt, expectedHash: expectedHash) else {
+
+        let storageRef = self.storage
+        let upgradedCredentials: (verified: Bool, upgradedSalt: String?, upgradedHash: String?) = try await Task.detached(priority: .userInitiated) {
+            let isValid = try storageRef.verifyPassword(password, salt: salt, expectedHash: expectedHash)
+            guard isValid else { return (false, nil, nil) }
+            if !expectedHash.hasPrefix("pbkdf2-sha256$") {
+                let newSalt = try storageRef.generateSalt()
+                let newHash = try storageRef.hashPassword(password, salt: newSalt)
+                return (true, newSalt, newHash)
+            }
+            return (true, nil, nil)
+        }.value
+
+        guard upgradedCredentials.verified else {
             let error = AuthError.incorrectPassword
             self.errorMessage = error.localizedDescription
             throw error
         }
-        
-        if !expectedHash.hasPrefix("pbkdf2-sha256$") {
-            account.salt = try storage.generateSalt()
-            account.passwordHash = try storage.hashPassword(password, salt: account.salt!)
+
+        if let upgradedSalt = upgradedCredentials.upgradedSalt,
+           let upgradedHash = upgradedCredentials.upgradedHash {
+            account.salt = upgradedSalt
+            account.passwordHash = upgradedHash
         }
         account.lastLoginAt = Date()
         try storage.saveAccount(account)
         try storage.saveActiveSession(email: trimmedEmail)
-        
-        let profile = account.toProfile()
-        self.currentUser = profile
-        self.isAuthenticated = true
-        self.sessionID = UUID()
-        if updatesAppState {
-            AppState.shared.apiKey = account.geminiApiKey ?? ""
-            AppState.shared.openAIApiKey = account.openaiApiKey ?? ""
-        }
-        self.errorMessage = nil
-        self.onAuthStateChanged?(true)
+        finalizeLocalAuthentication(with: account, firebaseSession: nil)
     }
-    
+
     // MARK: - Google Sign-In & Sign-Up
-    
+
+    public func signInWithGoogle(identity: GoogleUserIdentity) async throws {
+        self.errorMessage = nil
+        self.isLoading = true
+        defer { self.isLoading = false }
+
+        let trimmedEmail = identity.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedSubject = identity.subjectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard identity.emailVerified, !trimmedSubject.isEmpty else {
+            let error = AuthError.googleAuthFailed("Google did not verify this account's email address.")
+            self.errorMessage = error.localizedDescription
+            throw error
+        }
+        guard !trimmedEmail.isEmpty, isValidEmail(trimmedEmail) else {
+            let error = AuthError.invalidEmail
+            self.errorMessage = error.localizedDescription
+            throw error
+        }
+
+        if let backend = firebaseBackend, (identity.idToken != nil || identity.accessToken != nil) {
+            do {
+                let session = try await backend.signInWithGoogle(
+                    idToken: identity.idToken,
+                    accessToken: identity.accessToken,
+                    fallbackIdentity: identity
+                )
+                let candidateLocal = try? storage.getAccount(byEmail: session.email)
+                let compatibleLocal: StoredUserAccount? = {
+                    guard let existing = candidateLocal else { return nil }
+                    if existing.id == session.uid { return existing }
+                    if existing.authProvider == .google {
+                        let boundSubject = existing.googleSubjectId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if boundSubject.isEmpty || boundSubject == trimmedSubject {
+                            return existing
+                        }
+                    }
+                    return nil
+                }()
+                try await completeFirebaseSignIn(
+                    session: session,
+                    backend: backend,
+                    localAccountOverride: compatibleLocal,
+                    googleSubjectId: trimmedSubject
+                )
+            } catch let error as AuthError {
+                self.errorMessage = error.localizedDescription
+                throw error
+            } catch {
+                self.errorMessage = error.localizedDescription
+                throw error
+            }
+            return
+        }
+
+        try authenticateWithGoogle(identity: identity)
+    }
+
     public func authenticateWithGoogle(identity: GoogleUserIdentity) throws {
         let trimmedEmail = identity.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        
-        let finalDisplayName = identity.displayName.isEmpty
+        let trimmedSubject = identity.subjectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard identity.emailVerified, !trimmedSubject.isEmpty else {
+            let error = AuthError.googleAuthFailed("Google did not verify this account's email address.")
+            self.errorMessage = error.localizedDescription
+            throw error
+        }
+        guard !trimmedEmail.isEmpty, isValidEmail(trimmedEmail) else {
+            let error = AuthError.invalidEmail
+            self.errorMessage = error.localizedDescription
+            throw error
+        }
+
+        let finalDisplayName = identity.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (trimmedEmail.components(separatedBy: "@").first ?? "Google User")
-            : identity.displayName
-        
+            : identity.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+
         var account: StoredUserAccount
         if var existing = try storage.getAccount(byEmail: trimmedEmail) {
-            guard existing.authProvider == .google,
-                  existing.googleSubjectId == identity.subjectId else {
-                throw AuthError.googleAuthFailed("This email belongs to a different local account. Sign in with its original method.")
+            guard existing.authProvider == .google else {
+                let error = AuthError.googleAuthFailed("This email belongs to a different local account. Sign in with its original method.")
+                self.errorMessage = error.localizedDescription
+                throw error
             }
-            // Only the same verified Google subject can restore an account.
+            if let existingSubject = existing.googleSubjectId, !existingSubject.isEmpty {
+                guard existingSubject == trimmedSubject else {
+                    let error = AuthError.googleAuthFailed("This email belongs to a different local account. Sign in with its original method.")
+                    self.errorMessage = error.localizedDescription
+                    throw error
+                }
+            } else {
+                // Pre-PKCE migrated Google account: bind verified Google subject ID on first PKCE sign-in.
+                existing.googleSubjectId = trimmedSubject
+            }
             existing.lastLoginAt = Date()
             if existing.displayName.isEmpty || existing.displayName == existing.email {
                 existing.displayName = finalDisplayName
@@ -242,70 +390,389 @@ public final class AuthManager: ObservableObject {
                 displayName: finalDisplayName,
                 avatarUrl: identity.avatarUrl,
                 authProvider: .google,
-                googleSubjectId: identity.subjectId
+                googleSubjectId: trimmedSubject
             )
             try storage.saveAccount(account)
         }
-        
+
         try storage.saveActiveSession(email: trimmedEmail)
+        finalizeLocalAuthentication(with: account, firebaseSession: nil)
+    }
+
+    // MARK: - Firebase Cloud Hydration & Sync
+
+    private func completeFirebaseSignIn(
+        session: FirebaseAuthSession,
+        backend: any FirebaseBackendClient,
+        localAccountOverride: StoredUserAccount?,
+        googleSubjectId: String?
+    ) async throws {
+        let now = Date()
+        let existingDoc = try await backend.fetchUserDocument(uid: session.uid, idToken: session.idToken)
+
+        var resolvedGemini = localAccountOverride?.geminiApiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedOpenAI = localAccountOverride?.openaiApiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedOpenRouter = localAccountOverride?.openRouterApiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let encrypted = existingDoc?.encryptedCredentials,
+           let decrypted = try? encrypted.decrypt(uid: session.uid, projectId: backend.projectId) {
+            if let cloudGemini = decrypted.geminiApiKey, !cloudGemini.isEmpty {
+                resolvedGemini = cloudGemini
+            }
+            if let cloudOpenAI = decrypted.openaiApiKey, !cloudOpenAI.isEmpty {
+                resolvedOpenAI = cloudOpenAI
+            }
+            if let cloudOpenRouter = decrypted.openRouterApiKey, !cloudOpenRouter.isEmpty {
+                resolvedOpenRouter = cloudOpenRouter
+            }
+        }
+
+        let createdAt = existingDoc?.createdAt ?? localAccountOverride?.createdAt ?? now
+        let resolvedName: String = {
+            if !session.displayName.isEmpty { return session.displayName }
+            if let docName = existingDoc?.displayName, !docName.isEmpty { return docName }
+            if let localName = localAccountOverride?.displayName, !localName.isEmpty { return localName }
+            return session.email.components(separatedBy: "@").first ?? "User"
+        }()
+
+        let inMemoryAccount = StoredUserAccount(
+            id: session.uid,
+            email: session.email,
+            displayName: resolvedName,
+            avatarUrl: session.avatarUrl ?? existingDoc?.avatarUrl ?? localAccountOverride?.avatarUrl,
+            authProvider: session.authProvider,
+            passwordHash: nil,
+            salt: nil,
+            googleSubjectId: googleSubjectId ?? localAccountOverride?.googleSubjectId,
+            geminiApiKey: resolvedGemini?.isEmpty == true ? nil : resolvedGemini,
+            openaiApiKey: resolvedOpenAI?.isEmpty == true ? nil : resolvedOpenAI,
+            openRouterApiKey: resolvedOpenRouter?.isEmpty == true ? nil : resolvedOpenRouter,
+            createdAt: createdAt,
+            lastLoginAt: now
+        )
+
+        let localStorageAccount = StoredUserAccount(
+            id: session.uid,
+            email: session.email,
+            displayName: resolvedName,
+            avatarUrl: inMemoryAccount.avatarUrl,
+            authProvider: session.authProvider,
+            passwordHash: nil,
+            salt: nil,
+            googleSubjectId: inMemoryAccount.googleSubjectId,
+            geminiApiKey: nil,
+            openaiApiKey: nil,
+            openRouterApiKey: nil,
+            createdAt: createdAt,
+            lastLoginAt: now
+        )
+
+        let syncedSettings = existingDoc?.settings ?? (updatesAppState ? targetAppState.currentSyncedSettings() : nil)
+        let encryptedCreds = try EncryptedCloudCredentials.encrypt(
+            geminiApiKey: inMemoryAccount.geminiApiKey,
+            openaiApiKey: inMemoryAccount.openaiApiKey,
+            openRouterApiKey: inMemoryAccount.openRouterApiKey,
+            uid: session.uid,
+            projectId: backend.projectId,
+            updatedAt: now
+        )
+
+        let document = FirebaseUserDocument(
+            uid: session.uid,
+            email: session.email,
+            displayName: resolvedName,
+            avatarUrl: inMemoryAccount.avatarUrl,
+            authProvider: session.authProvider,
+            settings: syncedSettings,
+            encryptedCredentials: encryptedCreds,
+            createdAt: createdAt,
+            updatedAt: now,
+            lastLoginAt: now
+        )
+        try await backend.upsertUserDocument(document, idToken: session.idToken)
+
+        try storage.saveFirebaseSession(session)
+        try storage.saveAccount(localStorageAccount)
+        try storage.saveActiveSession(email: session.email)
+
+        self.lastKnownCreatedAt = createdAt
+        self.lastKnownSettings = syncedSettings
+        finalizeLocalAuthentication(with: inMemoryAccount, firebaseSession: session)
+
+        if updatesAppState, let cloudSettings = existingDoc?.settings {
+            targetAppState.applySyncedSettings(cloudSettings)
+        }
+    }
+
+    private func finalizeLocalAuthentication(
+        with account: StoredUserAccount,
+        firebaseSession: FirebaseAuthSession?
+    ) {
+        self.firebaseSession = firebaseSession
         self.currentUser = account.toProfile()
         self.isAuthenticated = true
         self.sessionID = UUID()
-        if updatesAppState {
-            AppState.shared.apiKey = account.geminiApiKey ?? ""
-            AppState.shared.openAIApiKey = account.openaiApiKey ?? ""
-        }
+        self.showGoogleSheet = false
         self.errorMessage = nil
         self.onAuthStateChanged?(true)
+        if updatesAppState {
+            targetAppState.synchronizeAuthentication(using: self)
+        }
     }
-    
-    // MARK: - Per-User Gemini API Key
-    
+
+    public func refreshFromCloudOnLaunch() async {
+        guard isAuthenticated,
+              let backend = firebaseBackend,
+              let currentSession = firebaseSession,
+              let currentEmail = currentUser?.email else {
+            return
+        }
+        let capturedSessionID = self.sessionID
+        do {
+            let activeSession = try await validFirebaseSession(currentSession, using: backend)
+            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+
+            let cloudDoc = try await backend.fetchUserDocument(uid: activeSession.uid, idToken: activeSession.idToken)
+            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+
+            if let cloudDoc {
+                self.lastKnownCreatedAt = cloudDoc.createdAt
+                if let settings = cloudDoc.settings {
+                    self.lastKnownSettings = settings
+                    if updatesAppState {
+                        targetAppState.applySyncedSettings(settings)
+                    }
+                }
+                if let creds = cloudDoc.encryptedCredentials,
+                   let decrypted = try? creds.decrypt(uid: activeSession.uid, projectId: backend.projectId) {
+                    var keyChanged = false
+                    let cloudGemini = decrypted.geminiApiKey?.isEmpty == true ? nil : decrypted.geminiApiKey
+                    let cloudOpenAI = decrypted.openaiApiKey?.isEmpty == true ? nil : decrypted.openaiApiKey
+                    let cloudOpenRouter = decrypted.openRouterApiKey?.isEmpty == true ? nil : decrypted.openRouterApiKey
+                    if cloudGemini != currentUser?.geminiApiKey {
+                        currentUser?.geminiApiKey = cloudGemini
+                        if updatesAppState { targetAppState.hydrateProviderKey(cloudGemini ?? "", for: .gemini) }
+                        keyChanged = true
+                    }
+                    if cloudOpenAI != currentUser?.openaiApiKey {
+                        currentUser?.openaiApiKey = cloudOpenAI
+                        if updatesAppState { targetAppState.hydrateProviderKey(cloudOpenAI ?? "", for: .openAI) }
+                        keyChanged = true
+                    }
+                    if cloudOpenRouter != currentUser?.openRouterApiKey {
+                        currentUser?.openRouterApiKey = cloudOpenRouter
+                        if updatesAppState { targetAppState.hydrateProviderKey(cloudOpenRouter ?? "", for: .openRouter) }
+                        keyChanged = true
+                    }
+                    if var existingAccount = try? storage.getAccount(byEmail: currentEmail),
+                       (existingAccount.geminiApiKey != nil || existingAccount.openaiApiKey != nil || existingAccount.openRouterApiKey != nil || existingAccount.passwordHash != nil || existingAccount.salt != nil) {
+                        existingAccount.geminiApiKey = nil
+                        existingAccount.openaiApiKey = nil
+                        existingAccount.openRouterApiKey = nil
+                        existingAccount.passwordHash = nil
+                        existingAccount.salt = nil
+                        try? storage.saveAccount(existingAccount)
+                    }
+                    if keyChanged {
+                        objectWillChange.send()
+                    }
+                }
+            }
+        } catch {
+            // Keep locally cached session usable when offline during launch hydration.
+        }
+    }
+
+    public func scheduleCloudSettingsSync(_ settings: SyncedUserSettings) {
+        self.lastKnownSettings = settings
+        guard firebaseBackend != nil, firebaseSession != nil, isAuthenticated else { return }
+        cloudSyncTask?.cancel()
+        cloudSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.performCloudSync(settings: settings)
+        }
+    }
+
+    public func syncCloudState(settings: SyncedUserSettings? = nil) async {
+        if let settings {
+            self.lastKnownSettings = settings
+        }
+        cloudSyncTask?.cancel()
+        cloudSyncTask = nil
+        await performCloudSync(settings: settings)
+    }
+
+    private func performCloudSync(settings: SyncedUserSettings? = nil) async {
+        guard let backend = firebaseBackend,
+              let currentSession = firebaseSession,
+              let user = currentUser,
+              isAuthenticated else {
+            return
+        }
+        let capturedSessionID = self.sessionID
+        do {
+            let activeSession = try await validFirebaseSession(currentSession, using: backend)
+            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+
+            let now = Date()
+            let createdAt = lastKnownCreatedAt ?? user.createdAt
+            let effectiveSettings = settings
+                ?? lastKnownSettings
+                ?? (updatesAppState ? targetAppState.currentSyncedSettings() : nil)
+            let encrypted = try EncryptedCloudCredentials.encrypt(
+                geminiApiKey: user.geminiApiKey,
+                openaiApiKey: user.openaiApiKey,
+                openRouterApiKey: user.openRouterApiKey,
+                uid: activeSession.uid,
+                projectId: backend.projectId,
+                updatedAt: now
+            )
+
+            let document = FirebaseUserDocument(
+                uid: activeSession.uid,
+                email: user.email,
+                displayName: user.displayName,
+                avatarUrl: user.avatarUrl,
+                authProvider: user.authProvider,
+                settings: effectiveSettings,
+                encryptedCredentials: encrypted,
+                createdAt: createdAt,
+                updatedAt: now,
+                lastLoginAt: user.lastLoginAt
+            )
+            try await backend.upsertUserDocument(document, idToken: activeSession.idToken)
+            self.lastKnownCreatedAt = createdAt
+            self.lastKnownSettings = effectiveSettings
+        } catch {
+            // Secrets are persisted exclusively in Firebase Firestore; local session cache stores metadata only.
+        }
+    }
+
+    private func validFirebaseSession(
+        _ session: FirebaseAuthSession,
+        using backend: any FirebaseBackendClient
+    ) async throws -> FirebaseAuthSession {
+        guard session.isExpired else { return session }
+        let refreshed = try await backend.refreshSession(refreshToken: session.refreshToken)
+        try? storage.saveFirebaseSession(refreshed)
+        self.firebaseSession = refreshed
+        return refreshed
+    }
+
+    // MARK: - Per-User Provider API Keys
+
     public func saveGeminiApiKey(_ apiKey: String) throws {
-        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let email = currentUser?.email else { throw AuthError.unauthenticated }
-        try storage.updateGeminiApiKey(forEmail: email, apiKey: trimmed)
-        currentUser?.geminiApiKey = trimmed
-        if updatesAppState { AppState.shared.apiKey = trimmed }
-        objectWillChange.send()
+        try saveProviderApiKey(apiKey, for: .gemini)
     }
-    
-    // MARK: - Per-User OpenAI API Key
-    
+
     public func saveOpenAIApiKey(_ apiKey: String) throws {
+        try saveProviderApiKey(apiKey, for: .openAI)
+    }
+
+    public func saveOpenRouterApiKey(_ apiKey: String) throws {
+        try saveProviderApiKey(apiKey, for: .openRouter)
+    }
+
+    private func saveProviderApiKey(_ apiKey: String, for provider: AIProvider) throws {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let email = currentUser?.email else { throw AuthError.unauthenticated }
-        try storage.updateOpenAIApiKey(forEmail: email, apiKey: trimmed)
-        currentUser?.openaiApiKey = trimmed
-        if updatesAppState { AppState.shared.openAIApiKey = trimmed }
+        let normalized = trimmed.isEmpty ? nil : trimmed
+
+        if firebaseBackend == nil {
+            switch provider {
+            case .gemini: try storage.updateGeminiApiKey(forEmail: email, apiKey: trimmed)
+            case .openAI: try storage.updateOpenAIApiKey(forEmail: email, apiKey: trimmed)
+            case .openRouter: try storage.updateOpenRouterApiKey(forEmail: email, apiKey: trimmed)
+            }
+        } else {
+            switch provider {
+            case .gemini: try? storage.updateGeminiApiKey(forEmail: email, apiKey: "")
+            case .openAI: try? storage.updateOpenAIApiKey(forEmail: email, apiKey: "")
+            case .openRouter: try? storage.updateOpenRouterApiKey(forEmail: email, apiKey: "")
+            }
+        }
+
+        switch provider {
+        case .gemini: currentUser?.geminiApiKey = normalized
+        case .openAI: currentUser?.openaiApiKey = normalized
+        case .openRouter: currentUser?.openRouterApiKey = normalized
+        }
+
+        if updatesAppState { targetAppState.hydrateProviderKey(trimmed, for: provider) }
         objectWillChange.send()
+
+        if firebaseBackend != nil, firebaseSession != nil {
+            cloudSyncTask?.cancel()
+            cloudSyncTask = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                await self.performCloudSync(settings: nil)
+            }
+        }
     }
-    
-    // MARK: - Sign Out
-    
+
+    // MARK: - Sign Out & Account Deletion
+
     public func signOut() {
+        cloudSyncTask?.cancel()
+        cloudSyncTask = nil
+        lastKnownCreatedAt = nil
+        lastKnownSettings = nil
+        firebaseSession = nil
         do { try storage.clearActiveSession() }
         catch { self.errorMessage = CredentialStorageError.unavailable.localizedDescription }
         self.sessionID = UUID()
         self.currentUser = nil
         self.isAuthenticated = false
-        if updatesAppState {
-            AppState.shared.apiKey = ""
-            AppState.shared.openAIApiKey = ""
-            AppState.shared.liveTranscript = ""
-            AppState.shared.activeQA = nil
-            AppState.shared.clearHistory()
-            AppState.shared.isListening = false
-            SpeechTranscriber.shared.stop()
-            GeminiLiveClient.shared.stop()
-            OpenAILiveClient.shared.stop()
-            Task { await AudioManager.shared.stop() }
-        }
+        self.showGoogleSheet = false
         self.onAuthStateChanged?(false)
+        if updatesAppState {
+            targetAppState.synchronizeAuthentication(using: self)
+        }
     }
-    
+
+    public func deleteCurrentAccount() throws {
+        guard isAuthenticated, let email = currentUser?.email else {
+            let error = AuthError.unauthenticated
+            self.errorMessage = error.localizedDescription
+            throw error
+        }
+        if updatesAppState {
+            targetAppState.onSessionStopRequested?()
+        }
+        do {
+            try storage.deleteAccount(email: email)
+        } catch {
+            self.errorMessage = CredentialStorageError.unavailable.localizedDescription
+            throw error
+        }
+        signOut()
+    }
+
+    public func deleteCurrentAccountAsync() async throws {
+        guard isAuthenticated, let email = currentUser?.email else {
+            let error = AuthError.unauthenticated
+            self.errorMessage = error.localizedDescription
+            throw error
+        }
+        if updatesAppState {
+            targetAppState.onSessionStopRequested?()
+        }
+        if let backend = firebaseBackend, let currentSession = firebaseSession {
+            let activeSession = try await validFirebaseSession(currentSession, using: backend)
+            try await backend.deleteUserDocument(uid: activeSession.uid, idToken: activeSession.idToken)
+            try await backend.deleteAuthAccount(idToken: activeSession.idToken)
+        }
+        do {
+            try storage.deleteAccount(email: email)
+        } catch {
+            self.errorMessage = CredentialStorageError.unavailable.localizedDescription
+            throw error
+        }
+        signOut()
+    }
+
     // MARK: - Validation
-    
+
     private func isValidEmail(_ email: String) -> Bool {
         let emailRegex = #"^[A-Z0-9a-z._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,64}$"#
         let predicate = NSPredicate(format: "SELF MATCHES %@", emailRegex)

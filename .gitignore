@@ -1,4 +1,4 @@
-# Swift builds, compiler output, and caches
+# Swift builds, compiler output, and Clang/Swift module caches
 .build/
 build/
 .spm-test/
@@ -7,10 +7,17 @@ build/
 DerivedData/
 ModuleCache/
 ModuleCache.noindex/
+clang-module-cache/
+org.llvm.clang*/
 /1MTWNDVONU6Q/
+/[0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]/
+/*.swiftmodule
 *.swiftmodule
+/*.swiftdoc
 *.swiftdoc
+/*.swiftsourceinfo
 *.swiftsourceinfo
+/*.pcm
 *.pcm
 *.o
 *.dSYM/
@@ -68,6 +75,14 @@ service-account*.json
 *.mp3
 recordings/
 transcripts/
+!.agents/
+!.agents/**
+
+# Local scratch, media, and non-product archives
+brag-output/
+temp/
+scratch/
+/*.zip
 
 # Do not nest a private Git repository inside the public source tree
 landing-page/.git/

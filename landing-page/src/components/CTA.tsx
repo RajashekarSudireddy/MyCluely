@@ -1,31 +1,84 @@
+"use client";
+
+import { useState } from "react";
+
+const BUILD_COMMAND = "./Scripts/check.sh && ./Scripts/run.sh";
+
 const trustItems = [
-  "No account required",
-  "Open source",
-  "MIT License",
+  "PBKDF2 & Apple Keychain vault",
+  "BYOK Gemini 3.8 & OpenAI Live",
+  "~4.4 MB signed .app · MIT License",
 ];
 
 export default function CTA() {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(BUILD_COMMAND);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  };
+
   return (
-    <section className="section section-plain">
+    <section id="get-started" className="section section-plain">
       <div className="wrap">
         <div className="panel p-8 sm:p-12 md:p-16 text-center">
-          <p className="eyebrow mb-4">Get started</p>
+          <p className="eyebrow mb-4">06 / Get started on macOS 14+</p>
           <h2 className="type-h1 max-w-2xl mx-auto">
-            Never miss another answer.
+            Build, verify, and launch in one command.
           </h2>
           <p className="section-copy mx-auto mt-4 mb-8 text-center">
-            Download MyCluely and start getting instant AI answers from every
-            meeting, lecture, and conversation — in under 60 seconds.
+            Run the offline security suites, compile the Hardened Runtime signed{" "}
+            <span className="token-name">build/MyCluely.app</span> (~4.4 MB) and{" "}
+            <span className="token-name">build/MyCluely.zip</span> (1.7 MB), and
+            launch the native workspace directly from your terminal.
           </p>
+
+          {/* Quick-build command block */}
+          <div className="max-w-2xl mx-auto mb-8 rounded-lg border border-hairline bg-coal p-4 text-left">
+            <div className="flex items-center justify-between gap-4 pb-3 mb-3 border-b border-hairline">
+              <span className="label">macOS 14+ · Apple Silicon · Swift 6</span>
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="label text-paper hover:text-accent transition-colors cursor-pointer"
+                aria-label="Copy build and run command"
+              >
+                {copied ? "Copied" : "Copy command"}
+              </button>
+            </div>
+            <pre className="m-0 overflow-x-auto font-mono text-sm text-paper">
+              <code>{BUILD_COMMAND}</code>
+            </pre>
+            <p className="text-xs text-muted mt-3">
+              Outputs signed{" "}
+              <span className="font-mono text-paper">build/MyCluely.app</span>,
+              verifies bundle signatures, runs{" "}
+              <span className="font-mono text-paper">
+                Scripts/security_scan.py
+              </span>
+              , and opens the main window (preview offline anytime with{" "}
+              <span className="font-mono text-paper">
+                ./Scripts/preview_native.sh
+              </span>
+              ).
+            </p>
+          </div>
+
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
-            <a href="#pricing" className="btn btn-primary w-full sm:w-auto">
+            <a href="#how-it-works" className="btn btn-primary w-full sm:w-auto">
               <span className="flex items-center gap-2">
-                Download for macOS — Free
+                Follow 4-Step Setup
                 <svg
                   className="w-4 h-4"
                   fill="none"
                   viewBox="0 0 24 24"
                   stroke="currentColor"
+                  aria-hidden="true"
                 >
                   <path
                     strokeLinecap="round"
@@ -37,12 +90,10 @@ export default function CTA() {
               </span>
             </a>
             <a
-              href="https://github.com"
-              target="_blank"
-              rel="noopener noreferrer"
+              href="#architecture"
               className="btn btn-secondary w-full sm:w-auto"
             >
-              View on GitHub
+              Inspect Swift 6 Architecture
             </a>
           </div>
 
