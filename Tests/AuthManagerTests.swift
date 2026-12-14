@@ -34,7 +34,11 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     var documentsByUid: [String: FirebaseUserDocument] = [:]
     var refreshCount = 0
     var failNextSignInError: AuthError?
+    var failNextRefreshError: AuthError?
+    var failNextFetchError: AuthError?
     var failNextUpsertError: AuthError?
+    var failNextDeleteDocumentError: AuthError?
+    var failNextDeleteAuthError: AuthError?
     var deletedUids: [String] = []
 
     private func syncLocked<T>(_ body: () throws -> T) rethrows -> T {
@@ -176,8 +180,12 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     func refreshSession(refreshToken: String) async throws -> FirebaseAuthSession {
         try syncLocked {
             refreshCount += 1
+            if let err = failNextRefreshError {
+                failNextRefreshError = nil
+                throw err
+            }
             guard let existing = sessionsByUid.values.first(where: { $0.refreshToken == refreshToken }) else {
-                throw AuthError.backendError("Your session expired. Please sign in again.")
+                throw AuthError.sessionRevoked
             }
             guard verifiedEmails.contains(existing.email) else {
                 throw AuthError.emailNotVerified
@@ -192,7 +200,11 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     }
 
     func deleteAuthAccount(idToken: String) async throws {
-        syncLocked {
+        try syncLocked {
+            if let err = failNextDeleteAuthError {
+                failNextDeleteAuthError = nil
+                throw err
+            }
             if let session = sessionsByUid.values.first(where: { $0.idToken == idToken }) {
                 sessionsByUid.removeValue(forKey: session.uid)
                 passwordsByEmail.removeValue(forKey: session.email)
@@ -203,7 +215,13 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     }
 
     func fetchUserDocument(uid: String, idToken: String) async throws -> FirebaseUserDocument? {
-        syncLocked { documentsByUid[uid] }
+        try syncLocked {
+            if let err = failNextFetchError {
+                failNextFetchError = nil
+                throw err
+            }
+            return documentsByUid[uid]
+        }
     }
 
     func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String) async throws {
@@ -217,7 +235,13 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     }
 
     func deleteUserDocument(uid: String, idToken: String) async throws {
-        syncLocked { _ = documentsByUid.removeValue(forKey: uid) }
+        try syncLocked {
+            if let err = failNextDeleteDocumentError {
+                failNextDeleteDocumentError = nil
+                throw err
+            }
+            _ = documentsByUid.removeValue(forKey: uid)
+        }
     }
 }
 
@@ -1216,7 +1240,7 @@ struct AuthManagerTestsRunner {
         }
         check(hijackState.apiKey == "victim-clean-gemini" && hijackState.audioSource == .microphone, "refreshFromCloudOnLaunch must reject mismatched uid")
 
-        // 5d. Unverified session fails closed on launch refresh
+        // 5d. Unverified session fails closed and signs out on launch refresh
         hijackBackend.documentsByUid[sharedHijackUid] = FirebaseUserDocument(
             uid: sharedHijackUid,
             email: victimEmail,
@@ -1231,12 +1255,9 @@ struct AuthManagerTestsRunner {
         try hijackStorage.saveFirebaseSession(unverifiedLaunchSession)
         let unverifiedLaunchManager = AuthManager(storage: hijackStorage, updatesAppState: false, firebaseBackend: hijackBackend)
         await unverifiedLaunchManager.refreshFromCloudOnLaunch()
-        if case .failed = unverifiedLaunchManager.cloudSyncState {
-            // Expected
-        } else {
-            preconditionFailure("refreshFromCloudOnLaunch must reject unverified session")
-        }
-        check(unverifiedLaunchManager.currentUser?.geminiApiKey == nil, "Unverified launch session must not hydrate cloud credentials")
+        check(!unverifiedLaunchManager.isAuthenticated && unverifiedLaunchManager.currentUser == nil && unverifiedLaunchManager.firebaseSession == nil, "Unverified launch session must fail closed and sign out")
+        check(unverifiedLaunchManager.errorMessage == AuthError.emailNotVerified.localizedDescription, "Unverified launch sign-out must publish emailNotVerified errorMessage")
+        check(try hijackStorage.getActiveSessionEmail() == nil, "Unverified launch sign-out must clear persisted session")
         print("PASS: Firebase email verification gating, pre-hijack & poisoned cloudDoc rejection, and EncryptedCloudCredentials v2 GCM AAD + v1 compatibility")
 
         // Regression suite (Fix 3): verified local account migration (F-0e2810b153) and empty Google subject rejection (F-39b3a1e796)
@@ -1391,5 +1412,207 @@ struct AuthManagerTestsRunner {
         check(migManager.currentUser?.geminiApiKey == "bound-google-migrated-gemini", "Firebase signInWithGoogle with matching non-empty googleSubjectId migrates local keys cleanly")
         check(try migStorage.getAccount(byEmail: fbBoundMigEmail)?.geminiApiKey == nil, "Migrated bound local Google account keys are scrubbed from local storage")
         print("PASS: verified local email/password migration, non-clobbering UID isolation, and nil/empty Google subject rejection")
+
+        // Regression suite (Fix 4): sessionRevoked mapping, fail-closed Firebase init, forced launch refresh, and deletion fail-closed hardening
+        // 1. Identity Toolkit & Firestore error mapping
+        for terminalCode in [
+            "USER_DISABLED",
+            "USER_NOT_FOUND",
+            "TOKEN_EXPIRED",
+            "INVALID_ID_TOKEN",
+            "INVALID_REFRESH_TOKEN",
+            "CREDENTIAL_TOO_OLD_LOGIN_AGAIN"
+        ] {
+            let nestedJSON = Data("{\"error\":{\"message\":\"\(terminalCode)\"}}".utf8)
+            check(
+                FirebaseRESTBackendService.mapIdentityToolkitError(data: nestedJSON, statusCode: 400, defaultProvider: .emailPassword) == .sessionRevoked,
+                "Identity Toolkit code \(terminalCode) must map to AuthError.sessionRevoked"
+            )
+            let suffixedJSON = Data("{\"error\":{\"message\":\"\(terminalCode) : details\"}}".utf8)
+            check(
+                FirebaseRESTBackendService.mapIdentityToolkitError(data: suffixedJSON, statusCode: 400, defaultProvider: .emailPassword) == .sessionRevoked,
+                "Suffixed Identity Toolkit code \(terminalCode) must map to AuthError.sessionRevoked"
+            )
+        }
+        let flatSecureTokenJSON = Data("{\"error\":\"INVALID_REFRESH_TOKEN\"}".utf8)
+        check(
+            FirebaseRESTBackendService.mapIdentityToolkitError(data: flatSecureTokenJSON, statusCode: 400, defaultProvider: .emailPassword) == .sessionRevoked,
+            "Flat securetoken INVALID_REFRESH_TOKEN payload must map to AuthError.sessionRevoked"
+        )
+        let emailNotFoundJSON = Data("{\"error\":{\"message\":\"EMAIL_NOT_FOUND\"}}".utf8)
+        check(
+            FirebaseRESTBackendService.mapIdentityToolkitError(data: emailNotFoundJSON, statusCode: 400, defaultProvider: .emailPassword) == .userNotFound,
+            "EMAIL_NOT_FOUND must continue to map to AuthError.userNotFound"
+        )
+        check(FirebaseRESTBackendService.mapFirestoreHTTPStatus(401, fallbackMessage: "Firestore") == .sessionRevoked, "Firestore HTTP 401 must map to AuthError.sessionRevoked")
+        check(FirebaseRESTBackendService.mapFirestoreHTTPStatus(403, fallbackMessage: "Firestore") == .sessionRevoked, "Firestore HTTP 403 must map to AuthError.sessionRevoked")
+        if case .backendError = FirebaseRESTBackendService.mapFirestoreHTTPStatus(500, fallbackMessage: "Firestore") {
+            // Expected
+        } else {
+            preconditionFailure("Firestore HTTP 500 must map to AuthError.backendError")
+        }
+
+        // 2. AuthManager.init fails closed in Firebase mode when firebaseSession is nil or mismatched
+        let revSuite = suiteName + ".fix4-revocation"
+        let revDefaults = UserDefaults(suiteName: revSuite)!
+        defer { revDefaults.removePersistentDomain(forName: revSuite) }
+        let revCreds = MemoryCredentials()
+        let revStorage = AuthStorage(defaults: revDefaults, credentials: revCreds)
+        let revBackend = MockFirebaseBackend()
+        let revEmail = ["revoked-user", "example.com"].joined(separator: "@")
+
+        // 2a. Missing firebaseSession in Firebase mode fails closed
+        try revStorage.saveAccount(StoredUserAccount(id: "uid-rev-1", email: revEmail, displayName: "Revoked", authProvider: .emailPassword))
+        try revStorage.saveActiveSession(email: revEmail)
+        let nilSessionInit = AuthManager(storage: revStorage, updatesAppState: false, firebaseBackend: revBackend)
+        check(!nilSessionInit.isAuthenticated && nilSessionInit.currentUser == nil && nilSessionInit.firebaseSession == nil, "Firebase-mode AuthManager.init must fail closed when firebaseSession is nil")
+        check(try revStorage.getActiveSessionEmail() == nil, "Firebase-mode init fail-closed must clear active session")
+
+        // 2b. UID-mismatched firebaseSession fails closed
+        try revStorage.saveAccount(StoredUserAccount(id: "uid-rev-real", email: revEmail, displayName: "Real", authProvider: .emailPassword))
+        try revStorage.saveFirebaseAccount(StoredUserAccount(id: "uid-rev-real", email: revEmail, displayName: "Real", authProvider: .emailPassword))
+        let mismatchTok = ["tok", "mismatch"].joined(separator: "-")
+        let mismatchRef = ["ref", "mismatch"].joined(separator: "-")
+        try revStorage.saveFirebaseSession(FirebaseAuthSession(
+            uid: "uid-rev-other",
+            email: revEmail,
+            displayName: "Other",
+            authProvider: .emailPassword,
+            idToken: mismatchTok,
+            refreshToken: mismatchRef,
+            expiresAt: Date().addingTimeInterval(3600),
+            emailVerified: true
+        ))
+        try revStorage.saveActiveSession(email: revEmail)
+        let uidMismatchInit = AuthManager(storage: revStorage, updatesAppState: false, firebaseBackend: revBackend)
+        check(!uidMismatchInit.isAuthenticated && uidMismatchInit.currentUser == nil && uidMismatchInit.firebaseSession == nil, "Firebase-mode AuthManager.init must fail closed on UID mismatch")
+        check(try revStorage.getActiveSessionEmail() == nil && revStorage.getFirebaseSession() == nil, "UID-mismatched init fail-closed must clear active session and Firebase session")
+
+        // 2c. Email-mismatched firebaseSession fails closed
+        try revStorage.saveFirebaseSession(FirebaseAuthSession(
+            uid: "uid-rev-real",
+            email: ["different-rev", "example.com"].joined(separator: "@"),
+            displayName: "Real",
+            authProvider: .emailPassword,
+            idToken: mismatchTok,
+            refreshToken: mismatchRef,
+            expiresAt: Date().addingTimeInterval(3600),
+            emailVerified: true
+        ))
+        try revStorage.saveActiveSession(email: revEmail)
+        let emailMismatchInit = AuthManager(storage: revStorage, updatesAppState: false, firebaseBackend: revBackend)
+        check(!emailMismatchInit.isAuthenticated && emailMismatchInit.currentUser == nil && emailMismatchInit.firebaseSession == nil, "Firebase-mode AuthManager.init must fail closed on email mismatch")
+        check(try revStorage.getActiveSessionEmail() == nil, "Email-mismatched init fail-closed must clear active session")
+
+        // 3. refreshFromCloudOnLaunch forces live refreshSession even on an UNEXPIRED token (X-3eb47caa76)
+        let revManager = AuthManager(storage: revStorage, updatesAppState: true, firebaseBackend: revBackend)
+        let revState = AppState(authManager: revManager, defaults: revDefaults)
+        let revIdTok = ["mock", "google", "id", "rev"].joined(separator: "-")
+        let revAccTok = ["mock", "google", "acc", "rev"].joined(separator: "-")
+        try await revManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: revEmail,
+            displayName: "Rev Test User",
+            subjectId: "rev-google-sub-1",
+            emailVerified: true,
+            idToken: revIdTok,
+            accessToken: revAccTok
+        ))
+        try revManager.saveGeminiApiKey("rev-live-gemini-key")
+        await revManager.syncCloudState(settings: revState.currentSyncedSettings())
+        check(revManager.firebaseSession?.isExpired == false, "Session starts with unexpired ID token")
+        let refreshCountBefore = revBackend.refreshCount
+        await revManager.refreshFromCloudOnLaunch()
+        check(revBackend.refreshCount == refreshCountBefore + 1, "refreshFromCloudOnLaunch must force live refreshSession even on unexpired ID token")
+        check(revManager.isAuthenticated && revState.apiKey == "rev-live-gemini-key", "Healthy forced launch refresh keeps user authenticated and keys hydrated")
+
+        // 4. sessionRevoked in refreshFromCloudOnLaunch (both refreshSession and Firestore 401/403 fetch) signs out and wipes RAM keys
+        revBackend.failNextRefreshError = .sessionRevoked
+        await revManager.refreshFromCloudOnLaunch()
+        check(!revManager.isAuthenticated && revManager.currentUser == nil && revManager.firebaseSession == nil, "refreshFromCloudOnLaunch must sign out on sessionRevoked from refreshSession")
+        check(revState.apiKey.isEmpty, "refreshFromCloudOnLaunch sign-out must wipe RAM BYOK keys from AppState")
+        check(try revStorage.getActiveSessionEmail() == nil && revStorage.getFirebaseSession() == nil, "refreshFromCloudOnLaunch sign-out must clear persisted session")
+        check(revManager.errorMessage == AuthError.sessionRevoked.localizedDescription, "refreshFromCloudOnLaunch sign-out must set sessionRevoked errorMessage")
+
+        try await revManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: revEmail,
+            displayName: "Rev Test User",
+            subjectId: "rev-google-sub-1",
+            emailVerified: true,
+            idToken: revIdTok,
+            accessToken: revAccTok
+        ))
+        check(revState.apiKey == "rev-live-gemini-key", "Re-sign-in restores key before fetch 401 test")
+        revBackend.failNextFetchError = .sessionRevoked
+        await revManager.refreshFromCloudOnLaunch()
+        check(!revManager.isAuthenticated && revState.apiKey.isEmpty && revManager.errorMessage == AuthError.sessionRevoked.localizedDescription, "refreshFromCloudOnLaunch must sign out and wipe RAM keys on Firestore 401/403 sessionRevoked")
+
+        // 5. sessionRevoked in performCloudSync signs out and wipes RAM keys
+        try await revManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: revEmail,
+            displayName: "Rev Test User",
+            subjectId: "rev-google-sub-1",
+            emailVerified: true,
+            idToken: revIdTok,
+            accessToken: revAccTok
+        ))
+        revBackend.failNextUpsertError = .sessionRevoked
+        await revManager.syncCloudState()
+        check(!revManager.isAuthenticated && revManager.currentUser == nil && revState.apiKey.isEmpty, "performCloudSync must sign out and wipe RAM keys on sessionRevoked")
+        check(try revStorage.getActiveSessionEmail() == nil && revManager.errorMessage == AuthError.sessionRevoked.localizedDescription, "performCloudSync sign-out must clear persisted session and expose sessionRevoked error")
+
+        // 6. deleteCurrentAccountAsync fails closed on sessionRevoked (e.g. CREDENTIAL_TOO_OLD_LOGIN_AGAIN), nil firebaseSession, and post-cloud-delete local storage errors (X-cb16c94c13)
+        try await revManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: revEmail,
+            displayName: "Rev Test User",
+            subjectId: "rev-google-sub-1",
+            emailVerified: true,
+            idToken: revIdTok,
+            accessToken: revAccTok
+        ))
+        revBackend.failNextDeleteAuthError = .sessionRevoked
+        do {
+            try await revManager.deleteCurrentAccountAsync()
+            preconditionFailure("deleteCurrentAccountAsync must rethrow sessionRevoked on CREDENTIAL_TOO_OLD_LOGIN_AGAIN")
+        } catch AuthError.sessionRevoked { }
+        check(!revManager.isAuthenticated && revManager.currentUser == nil && revState.apiKey.isEmpty, "deleteCurrentAccountAsync must sign out and wipe RAM keys on sessionRevoked")
+        check(try revStorage.getActiveSessionEmail() == nil && revManager.errorMessage == AuthError.sessionRevoked.localizedDescription, "deleteCurrentAccountAsync sessionRevoked must clear persisted session and set errorMessage")
+
+        // 6b. Nil firebaseSession in Firebase mode must throw sessionRevoked and sign out (never skip cloud deletion)
+        let nilSessionDeleteEmail = ["nil-session-del", "example.com"].joined(separator: "@")
+        try revManager.authenticateWithGoogle(identity: GoogleUserIdentity(
+            email: nilSessionDeleteEmail,
+            displayName: "Nil Session Delete",
+            subjectId: "nil-session-sub-1",
+            emailVerified: true
+        ))
+        check(revManager.isAuthenticated && revManager.firebaseSession == nil, "Setup authenticated Firebase-mode manager with nil firebaseSession")
+        do {
+            try await revManager.deleteCurrentAccountAsync()
+            preconditionFailure("deleteCurrentAccountAsync must fail closed with sessionRevoked when firebaseSession is nil in Firebase mode")
+        } catch AuthError.sessionRevoked { }
+        check(!revManager.isAuthenticated && revManager.currentUser == nil && revManager.firebaseSession == nil, "deleteCurrentAccountAsync with nil firebaseSession must sign out")
+        check(revManager.errorMessage == AuthError.sessionRevoked.localizedDescription, "deleteCurrentAccountAsync with nil firebaseSession must set sessionRevoked errorMessage")
+        check(try revStorage.getActiveSessionEmail() == nil, "deleteCurrentAccountAsync with nil firebaseSession must clear active session")
+
+        // 6c. Local storage failure after successful cloud deletion must still sign out and wipe RAM keys
+        try await revManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: revEmail,
+            displayName: "Rev Test User",
+            subjectId: "rev-google-sub-1",
+            emailVerified: true,
+            idToken: revIdTok,
+            accessToken: revAccTok
+        ))
+        let revUidBeforeDelete = revManager.firebaseSession!.uid
+        revCreds.failWrites = true
+        do {
+            try await revManager.deleteCurrentAccountAsync()
+            preconditionFailure("deleteCurrentAccountAsync must propagate local storage failure after cloud deletion")
+        } catch CredentialStorageError.unavailable { }
+        revCreds.failWrites = false
+        check(revBackend.deletedUids.contains(revUidBeforeDelete), "Cloud auth account was deleted")
+        check(!revManager.isAuthenticated && revManager.currentUser == nil && revManager.firebaseSession == nil && revState.apiKey.isEmpty, "deleteCurrentAccountAsync must still sign out and wipe RAM keys even if local storage deletion throws after cloud deletion")
+        check(try revStorage.getActiveSessionEmail() == nil, "deleteCurrentAccountAsync post-cloud-delete signOut must clear persisted session")
+        print("PASS: sessionRevoked mapping, fail-closed Firebase init, forced launch refresh, and deletion fail-closed hardening")
     }
 }

@@ -61,34 +61,24 @@ public final class AuthManager: ObservableObject {
         do {
             if let email = try storage.getActiveSessionEmail() {
                 if firebaseBackend != nil {
-                    let savedSession = try? storage.getFirebaseSession()
                     let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard let fbSession = try? storage.getFirebaseSession(),
+                          !fbSession.uid.isEmpty else {
+                        try? storage.clearActiveSession()
+                        return
+                    }
+                    let sessionEmail = fbSession.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard sessionEmail.isEmpty || sessionEmail == normalizedEmail else {
+                        try? storage.clearActiveSession()
+                        return
+                    }
                     let restoredAccount: StoredUserAccount?
-                    if let fbSession = savedSession,
-                       fbSession.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedEmail {
-                        if let uidAccount = try storage.getFirebaseAccount(byUid: fbSession.uid) {
-                            restoredAccount = uidAccount
-                        } else if var emailAccount = try storage.getAccount(byEmail: email),
-                                  emailAccount.id == fbSession.uid {
-                            if emailAccount.geminiApiKey != nil || emailAccount.openaiApiKey != nil || emailAccount.openRouterApiKey != nil || emailAccount.passwordHash != nil || emailAccount.salt != nil {
-                                emailAccount.geminiApiKey = nil
-                                emailAccount.openaiApiKey = nil
-                                emailAccount.openRouterApiKey = nil
-                                emailAccount.passwordHash = nil
-                                emailAccount.salt = nil
-                                try? storage.saveAccount(emailAccount)
-                            }
-                            restoredAccount = emailAccount
-                        } else {
-                            restoredAccount = StoredUserAccount(
-                                id: fbSession.uid,
-                                email: fbSession.email,
-                                displayName: fbSession.displayName,
-                                avatarUrl: fbSession.avatarUrl,
-                                authProvider: fbSession.authProvider
-                            )
-                        }
-                    } else if var emailAccount = try storage.getAccount(byEmail: email) {
+                    if let uidAccount = try storage.getFirebaseAccount(byUid: fbSession.uid),
+                       uidAccount.id == fbSession.uid,
+                       uidAccount.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedEmail {
+                        restoredAccount = uidAccount
+                    } else if var emailAccount = try storage.getAccount(byEmail: email),
+                              emailAccount.id == fbSession.uid {
                         if emailAccount.geminiApiKey != nil || emailAccount.openaiApiKey != nil || emailAccount.openRouterApiKey != nil || emailAccount.passwordHash != nil || emailAccount.salt != nil {
                             emailAccount.geminiApiKey = nil
                             emailAccount.openaiApiKey = nil
@@ -101,14 +91,16 @@ public final class AuthManager: ObservableObject {
                     } else {
                         restoredAccount = nil
                     }
-                    if let account = restoredAccount {
-                        try? storage.purgeLegacyKeys()
-                        self.currentUser = account.toProfile()
-                        self.isAuthenticated = true
-                        self.sessionID = UUID()
-                        self.lastKnownCreatedAt = account.createdAt
-                        self.firebaseSession = savedSession
+                    guard let account = restoredAccount else {
+                        try? storage.clearActiveSession()
+                        return
                     }
+                    try? storage.purgeLegacyKeys()
+                    self.currentUser = account.toProfile()
+                    self.isAuthenticated = true
+                    self.sessionID = UUID()
+                    self.lastKnownCreatedAt = account.createdAt
+                    self.firebaseSession = fbSession
                 } else if let account = try storage.getAccount(byEmail: email) {
                     self.currentUser = account.toProfile()
                     self.isAuthenticated = true
@@ -619,6 +611,12 @@ public final class AuthManager: ObservableObject {
         }
     }
 
+    private func handleTerminalSessionError(_ error: AuthError, expectedSessionID: UUID) {
+        guard self.sessionID == expectedSessionID, self.isAuthenticated else { return }
+        signOut()
+        self.errorMessage = error.localizedDescription
+    }
+
     public func refreshFromCloudOnLaunch() async {
         guard isAuthenticated,
               let backend = firebaseBackend,
@@ -628,10 +626,10 @@ public final class AuthManager: ObservableObject {
         }
         let capturedSessionID = self.sessionID
         do {
-            let activeSession = try await validFirebaseSession(currentSession, using: backend)
+            let activeSession = try await validFirebaseSession(currentSession, using: backend, forceRefresh: true)
             guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
             guard activeSession.emailVerified else {
-                self.cloudSyncState = .failed(AuthError.emailNotVerified.localizedDescription)
+                handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
                 return
             }
 
@@ -693,6 +691,10 @@ public final class AuthManager: ObservableObject {
                 }
                 self.cloudSyncState = .synced(Date())
             }
+        } catch AuthError.sessionRevoked {
+            handleTerminalSessionError(.sessionRevoked, expectedSessionID: capturedSessionID)
+        } catch AuthError.emailNotVerified {
+            handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
         } catch {
             if self.sessionID == capturedSessionID, self.isAuthenticated {
                 self.cloudSyncState = .failed(error.localizedDescription)
@@ -752,7 +754,7 @@ public final class AuthManager: ObservableObject {
             let activeSession = try await validFirebaseSession(currentSession, using: backend)
             guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
             guard activeSession.emailVerified else {
-                self.cloudSyncState = .failed(AuthError.emailNotVerified.localizedDescription)
+                handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
                 return
             }
 
@@ -789,6 +791,10 @@ public final class AuthManager: ObservableObject {
             self.cloudSyncState = .synced(now)
         } catch is CancellationError {
             // Superseded by a newer sync task.
+        } catch AuthError.sessionRevoked {
+            handleTerminalSessionError(.sessionRevoked, expectedSessionID: capturedSessionID)
+        } catch AuthError.emailNotVerified {
+            handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
         } catch {
             guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
             self.cloudSyncState = .failed(error.localizedDescription)
@@ -797,9 +803,10 @@ public final class AuthManager: ObservableObject {
 
     private func validFirebaseSession(
         _ session: FirebaseAuthSession,
-        using backend: any FirebaseBackendClient
+        using backend: any FirebaseBackendClient,
+        forceRefresh: Bool = false
     ) async throws -> FirebaseAuthSession {
-        guard session.isExpired || !session.emailVerified else { return session }
+        guard forceRefresh || session.isExpired || !session.emailVerified else { return session }
         let refreshed = try await backend.refreshSession(refreshToken: session.refreshToken)
         try? storage.saveFirebaseSession(refreshed)
         self.firebaseSession = refreshed
@@ -932,22 +939,52 @@ public final class AuthManager: ObservableObject {
             self.errorMessage = error.localizedDescription
             throw error
         }
+        let capturedSessionID = self.sessionID
+        let targetUID = currentUser?.id
         if updatesAppState {
             targetAppState.onSessionStopRequested?()
         }
-        if let backend = firebaseBackend, let currentSession = firebaseSession {
-            let activeSession = try await validFirebaseSession(currentSession, using: backend)
-            try await backend.deleteUserDocument(uid: activeSession.uid, idToken: activeSession.idToken)
-            try await backend.deleteAuthAccount(idToken: activeSession.idToken)
+
+        var cloudAccountDeleted = false
+        if let backend = firebaseBackend {
+            guard let currentSession = firebaseSession else {
+                handleTerminalSessionError(.sessionRevoked, expectedSessionID: capturedSessionID)
+                throw AuthError.sessionRevoked
+            }
+            do {
+                let activeSession = try await validFirebaseSession(currentSession, using: backend)
+                guard activeSession.emailVerified else {
+                    throw AuthError.emailNotVerified
+                }
+                try await backend.deleteUserDocument(uid: activeSession.uid, idToken: activeSession.idToken)
+                try await backend.deleteAuthAccount(idToken: activeSession.idToken)
+                cloudAccountDeleted = true
+            } catch AuthError.sessionRevoked {
+                handleTerminalSessionError(.sessionRevoked, expectedSessionID: capturedSessionID)
+                throw AuthError.sessionRevoked
+            } catch AuthError.emailNotVerified {
+                handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
+                throw AuthError.emailNotVerified
+            } catch {
+                self.errorMessage = error.localizedDescription
+                throw error
+            }
         }
+
         do {
-            if firebaseBackend != nil, let uid = currentUser?.id {
+            if firebaseBackend != nil, let uid = targetUID {
                 try storage.deleteFirebaseAccount(uid: uid)
             }
-            if firebaseBackend == nil || (try? storage.getAccount(byEmail: email))?.id == currentUser?.id {
+            if firebaseBackend == nil || (try? storage.getAccount(byEmail: email))?.id == targetUID {
                 try storage.deleteAccount(email: email)
             }
         } catch {
+            if updatesAppState && cloudAccountDeleted {
+                targetAppState.clearScopedPreferences(forEmail: email)
+            }
+            if cloudAccountDeleted && self.sessionID == capturedSessionID && self.isAuthenticated {
+                signOut()
+            }
             self.errorMessage = CredentialStorageError.unavailable.localizedDescription
             throw error
         }

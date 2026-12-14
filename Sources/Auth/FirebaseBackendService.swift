@@ -673,14 +673,14 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
 
         let (data, httpResponse) = try await performRequest(request)
         guard (200...299).contains(httpResponse.statusCode) else {
-            throw mapIdentityToolkitError(data: data, statusCode: httpResponse.statusCode, defaultProvider: .emailPassword)
+            throw Self.mapIdentityToolkitError(data: data, statusCode: httpResponse.statusCode, defaultProvider: .emailPassword)
         }
         guard let decoded = try? JSONDecoder().decode(RefreshResponse.self, from: data) else {
             throw AuthError.backendError("Invalid Firebase token refresh response.")
         }
 
         guard let lookup = try await lookupAccount(idToken: decoded.id_token) else {
-            throw AuthError.backendError("Could not verify refreshed Firebase account.")
+            throw AuthError.sessionRevoked
         }
         let isEmailVerified = lookup.emailVerified ?? false
         guard isEmailVerified else {
@@ -734,7 +734,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             return nil
         }
         guard (200...299).contains(httpResponse.statusCode) else {
-            throw AuthError.backendError("Could not load user profile from Firestore (HTTP \(httpResponse.statusCode)).")
+            throw Self.mapFirestoreHTTPStatus(httpResponse.statusCode, fallbackMessage: "Could not load user profile from Firestore")
         }
         return try decodeFirestoreUserDocument(from: data, fallbackUid: uid)
     }
@@ -749,7 +749,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
 
         let (_, httpResponse) = try await performRequest(request)
         guard (200...299).contains(httpResponse.statusCode) else {
-            throw AuthError.backendError("Could not sync user profile to Firestore (HTTP \(httpResponse.statusCode)).")
+            throw Self.mapFirestoreHTTPStatus(httpResponse.statusCode, fallbackMessage: "Could not sync user profile to Firestore")
         }
     }
 
@@ -764,7 +764,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             return
         }
         guard (200...299).contains(httpResponse.statusCode) else {
-            throw AuthError.backendError("Could not delete user data from Firestore (HTTP \(httpResponse.statusCode)).")
+            throw Self.mapFirestoreHTTPStatus(httpResponse.statusCode, fallbackMessage: "Could not delete user data from Firestore")
         }
     }
 
@@ -814,7 +814,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
 
         let (data, httpResponse) = try await performRequest(request)
         guard (200...299).contains(httpResponse.statusCode) else {
-            throw mapIdentityToolkitError(data: data, statusCode: httpResponse.statusCode, defaultProvider: defaultProvider)
+            throw Self.mapIdentityToolkitError(data: data, statusCode: httpResponse.statusCode, defaultProvider: defaultProvider)
         }
         if ResponseBody.self == EmptyPayload.self, let empty = EmptyPayload() as? ResponseBody {
             return empty
@@ -852,21 +852,43 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
         return URL(string: "https://firestore.googleapis.com/v1/projects/\(config.projectId)/databases/\(encodedDB)/documents/users/\(encodedUID)")!
     }
 
-    private func mapIdentityToolkitError(data: Data, statusCode: Int, defaultProvider: AuthProvider) -> AuthError {
+    public static func mapFirestoreHTTPStatus(_ statusCode: Int, fallbackMessage: String) -> AuthError {
+        if statusCode == 401 || statusCode == 403 {
+            return .sessionRevoked
+        }
+        return .backendError("\(fallbackMessage) (HTTP \(statusCode)).")
+    }
+
+    public static func mapIdentityToolkitError(data: Data, statusCode: Int, defaultProvider: AuthProvider) -> AuthError {
         struct FirebaseErrorEnvelope: Decodable {
             struct InnerError: Decodable {
                 let message: String?
             }
             let error: InnerError?
         }
+        struct StringErrorEnvelope: Decodable {
+            let error: String?
+        }
 
-        let rawMessage = (try? JSONDecoder().decode(FirebaseErrorEnvelope.self, from: data))?.error?.message ?? ""
-        let code = rawMessage.split(separator: ":").first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? rawMessage
+        let rawMessage: String
+        if let nested = (try? JSONDecoder().decode(FirebaseErrorEnvelope.self, from: data))?.error?.message {
+            rawMessage = nested
+        } else if let flat = (try? JSONDecoder().decode(StringErrorEnvelope.self, from: data))?.error {
+            rawMessage = flat
+        } else {
+            rawMessage = ""
+        }
+        let code = rawMessage
+            .split(separator: ":")
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased() ?? rawMessage.uppercased()
 
         switch code {
         case "EMAIL_EXISTS":
             return .userAlreadyExists
-        case "EMAIL_NOT_FOUND", "USER_NOT_FOUND":
+        case "EMAIL_NOT_FOUND":
             return .userNotFound
         case "INVALID_PASSWORD":
             return .incorrectPassword
@@ -878,12 +900,15 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             return .passwordTooShort
         case "TOO_MANY_ATTEMPTS_TRY_LATER":
             return .backendError("Too many sign-in attempts. Please wait a moment and try again.")
-        case "USER_DISABLED":
-            return .backendError("This account has been disabled.")
+        case "USER_DISABLED",
+             "USER_NOT_FOUND",
+             "TOKEN_EXPIRED",
+             "INVALID_ID_TOKEN",
+             "INVALID_REFRESH_TOKEN",
+             "CREDENTIAL_TOO_OLD_LOGIN_AGAIN":
+            return .sessionRevoked
         case "OPERATION_NOT_ALLOWED":
             return .backendError("This sign-in method is not enabled for this Firebase project.")
-        case "TOKEN_EXPIRED", "INVALID_ID_TOKEN", "CREDENTIAL_TOO_OLD_LOGIN_AGAIN":
-            return .backendError("Your session expired. Please sign in again.")
         case "INVALID_IDP_RESPONSE":
             return .googleAuthFailed("Google credential could not be verified by Firebase.")
         default:

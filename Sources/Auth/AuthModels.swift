@@ -127,6 +127,7 @@ public enum AuthError: LocalizedError, Equatable, Sendable {
     case unauthenticated
     case emailVerificationRequired
     case emailNotVerified
+    case sessionRevoked
     case backendError(String)
     
     public var errorDescription: String? {
@@ -155,6 +156,8 @@ public enum AuthError: LocalizedError, Equatable, Sendable {
             return "Account created. Please check your inbox and verify your email address before signing in."
         case .emailNotVerified:
             return "Please verify your email address before signing in. Check your inbox for the verification link."
+        case .sessionRevoked:
+            return "Your session expired or was revoked. Please sign in again."
         case .backendError(let message):
             return message
         }
