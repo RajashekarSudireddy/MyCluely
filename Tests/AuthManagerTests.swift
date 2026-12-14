@@ -1,4 +1,5 @@
 import Foundation
+import AuthenticationServices
 import CryptoKit
 import Darwin
 
@@ -2185,5 +2186,13 @@ struct AuthManagerTestsRunner {
         check(f6State.apiKey == "user-b-protected-key" && f6State.history.count == 1, "Stale AppState.deleteAccountAsync must not wipe User B's keys or history")
         check(!f6Manager.isDeletingAccount, "isDeletingAccount stays false for User B after User A's stale delete exits")
         print("PASS: Firestore currentDocument.exists=true precondition, cloudSyncTask cleanup, cancelling timeout, instant signOutAsync revocation, and deletion barriers")
+
+        // Regression suite (Fix 7): ephemeral ASWebAuthenticationSession prevents Google OAuth cookie persistence across sign-out (F-4141d85982)
+        let ephemeralOAuthSession = GoogleOAuthService.makeAuthenticationSession(
+            url: URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!,
+            callbackScheme: "com.example.oauth"
+        ) { _, _ in }
+        check(ephemeralOAuthSession.prefersEphemeralWebBrowserSession == true, "Google OAuth ASWebAuthenticationSession must enforce prefersEphemeralWebBrowserSession == true")
+        print("PASS: ephemeral Google OAuth ASWebAuthenticationSession enforcement")
     }
 }

@@ -147,9 +147,10 @@ public final class GoogleOAuthService: NSObject, ASWebAuthenticationPresentation
             try await withCheckedThrowingContinuation { continuation in
                 let gate = OAuthContinuationGate(continuation)
                 self.activeContinuationGate = gate
-                let session = ASWebAuthenticationSession(
+                let session = Self.makeAuthenticationSession(
                     url: authUrl,
-                    callbackURLScheme: callbackScheme
+                    callbackScheme: callbackScheme,
+                    presentationContextProvider: self
                 ) { callbackURL, error in
                     if let error = error as? ASWebAuthenticationSessionError, error.code == .canceledLogin {
                         gate.resume(with: .failure(AuthError.googleAuthCancelled))
@@ -166,8 +167,6 @@ public final class GoogleOAuthService: NSObject, ASWebAuthenticationPresentation
                     gate.resume(with: .success(callbackURL))
                 }
                 
-                session.presentationContextProvider = self
-                session.prefersEphemeralWebBrowserSession = false
                 self.currentSession = session
                 
                 if !session.start() {
@@ -187,6 +186,22 @@ public final class GoogleOAuthService: NSObject, ASWebAuthenticationPresentation
 
         // Exchange code for token and fetch profile
         return try await exchangeCodeAndFetchUser(authCode: authCode, clientId: trimmedClientId, verifier: verifier, redirectUri: redirectUri)
+    }
+
+    public static func makeAuthenticationSession(
+        url: URL,
+        callbackScheme: String,
+        presentationContextProvider: (any ASWebAuthenticationPresentationContextProviding)? = nil,
+        completionHandler: @escaping ASWebAuthenticationSession.CompletionHandler
+    ) -> ASWebAuthenticationSession {
+        let session = ASWebAuthenticationSession(
+            url: url,
+            callbackURLScheme: callbackScheme,
+            completionHandler: completionHandler
+        )
+        session.presentationContextProvider = presentationContextProvider
+        session.prefersEphemeralWebBrowserSession = true
+        return session
     }
     
     public static func validateCallback(_ callback: URL, scheme: String, expectedState: String) throws -> String {
