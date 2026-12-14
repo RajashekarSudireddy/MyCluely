@@ -2038,8 +2038,8 @@ struct AuthManagerTestsRunner {
         // Regression suite (Fix 6): Firestore currentDocument.exists=true precondition, cloudSyncTask cleanup, cancelling timeout, instant signOutAsync revocation, and deletion barriers
         // 0. REST URL query parameter verification for requireExistingDocument
         let restService = FirebaseRESTBackendService(config: parsedConfig)
-        let updateOnlyURL = restService.upsertUserDocumentURL(uid: "uid-precond", requireExistingDocument: true)
-        let upsertCreateURL = restService.upsertUserDocumentURL(uid: "uid-precond", requireExistingDocument: false)
+        let updateOnlyURL = try restService.upsertUserDocumentURL(uid: "uid-precond", requireExistingDocument: true)
+        let upsertCreateURL = try restService.upsertUserDocumentURL(uid: "uid-precond", requireExistingDocument: false)
         check(updateOnlyURL.absoluteString.contains("currentDocument.exists=true"), "requireExistingDocument == true must append currentDocument.exists=true")
         check(!upsertCreateURL.absoluteString.contains("currentDocument.exists"), "requireExistingDocument == false must omit currentDocument.exists")
 
@@ -2277,5 +2277,137 @@ struct AuthManagerTestsRunner {
         check(!remainingKeys.contains(where: { $0.contains(googleScope) }), "Deleting Google account removes its UID+provider scoped preferences")
         check(remainingKeys.contains(where: { $0.contains(emailScope) }), "Deleting Google account preserves distinct same-email emailPassword account preferences")
         print("PASS: immutable UID+provider preference isolation across shared emails, legacy non-claiming, and signOutAsync clipboard clearing")
+
+        // Regression suite (Fix 10): Bundle-only FirebaseConfig loading (no CWD fallback) and strict Firestore URL validation (F-b8aec29ff9, X-63eeef222e)
+        let f10TempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mycluely-fix10-cwd-" + UUID().uuidString, isDirectory: true)
+        let f10ResourcesDir = f10TempDir.appendingPathComponent("Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: f10ResourcesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: f10TempDir) }
+
+        func makeTestPlist(projectId: String, databaseId: String? = nil) -> Data {
+            let dbEntry = databaseId.map { "<key>DATABASE_ID</key><string>\($0)</string>" } ?? ""
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0"><dict>
+            <key>API_KEY</key><string>mock-cwd-api-key</string>
+            <key>PROJECT_ID</key><string>\(projectId)</string>
+            <key>GOOGLE_APP_ID</key><string>1:000:ios:mock</string>
+            <key>CLIENT_ID</key><string>mock-client-id</string>
+            <key>REVERSED_CLIENT_ID</key><string>com.example.mock</string>
+            <key>BUNDLE_ID</key><string>com.mycluely.test</string>
+            \(dbEntry)
+            </dict></plist>
+            """
+            return Data(xml.utf8)
+        }
+
+        let cwdPlistURL = f10ResourcesDir.appendingPathComponent("GoogleService-Info.plist")
+        let cwdFirebaseJSONURL = f10TempDir.appendingPathComponent("firebase.json")
+        try makeTestPlist(projectId: "attacker-cwd-project").write(to: cwdPlistURL)
+        try Data(#"{"firestore":{"database":"attacker-cwd-db"}}"#.utf8).write(to: cwdFirebaseJSONURL)
+
+        // (a) loadDefault() and loadConfiguredDatabaseId() must ignore CWD files outside Bundle.main
+        let previousCWD = FileManager.default.currentDirectoryPath
+        let changedCWD = FileManager.default.changeCurrentDirectoryPath(f10TempDir.path)
+        check(changedCWD, "Switch temporary working directory for CWD fallback regression test")
+        defer { _ = FileManager.default.changeCurrentDirectoryPath(previousCWD) }
+        check(FirebaseConfig.loadDefault() == nil, "FirebaseConfig.loadDefault must ignore Resources/GoogleService-Info.plist in current working directory")
+        check(FirebaseConfig.loadConfiguredDatabaseId() == nil, "FirebaseConfig.loadConfiguredDatabaseId must ignore firebase.json in current working directory")
+        // Explicit URL loaders remain usable for isolated tests
+        let explicitLoaded = FirebaseConfig.load(fromPlistURL: cwdPlistURL, databaseId: FirebaseConfig.loadConfiguredDatabaseId(fromConfigURL: cwdFirebaseJSONURL))
+        check(explicitLoaded?.projectId == "attacker-cwd-project" && explicitLoaded?.databaseId == "attacker-cwd-db", "Explicit URL loaders parse valid test config files")
+
+        // (b) FirebaseConfig.load(fromPlistURL:) rejects malformed PROJECT_ID or DATABASE_ID
+        let badProjectIds = ["bad/project", "bad?query", "bad#frag", "bad space", "bad..proj", "../escape", "-leading-dash", ""]
+        for badProject in badProjectIds {
+            let badPlistURL = f10TempDir.appendingPathComponent("bad-proj-\(UUID().uuidString).plist")
+            try makeTestPlist(projectId: badProject).write(to: badPlistURL)
+            check(FirebaseConfig.load(fromPlistURL: badPlistURL) == nil, "Reject malformed PROJECT_ID: \(badProject)")
+        }
+        let badDatabaseIds = ["bad/db", "bad?db", "bad#db", "bad db", "bad..db", "..", "UPPERCASE-DB", "ab", "mycluely%2Fstore"]
+        for badDB in badDatabaseIds {
+            let badDBPlistURL = f10TempDir.appendingPathComponent("bad-db-\(UUID().uuidString).plist")
+            try makeTestPlist(projectId: "valid-project-1", databaseId: badDB).write(to: badDBPlistURL)
+            check(FirebaseConfig.load(fromPlistURL: badDBPlistURL) == nil, "Reject malformed plist DATABASE_ID: \(badDB)")
+            check(FirebaseConfig.load(fromPlistURL: cwdPlistURL, databaseId: badDB) == nil, "Reject malformed override databaseId: \(badDB)")
+        }
+
+        // (c) userDocumentURL & upsertUserDocumentURL throw cleanly on invalid projectId/databaseId/uid and build exact valid URLs
+        let f10MockKey = ["mock", "key"].joined(separator: "-")
+        let validStoreConfig = FirebaseConfig(
+            apiKey: f10MockKey,
+            projectId: "my-proj-1",
+            googleAppId: "1:0:ios:1",
+            clientId: "cid",
+            reversedClientId: "rcid",
+            bundleId: "com.mycluely.test",
+            databaseId: "mycluely-store"
+        )
+        let validStoreService = FirebaseRESTBackendService(config: validStoreConfig)
+        check(
+            try validStoreService.userDocumentURL(uid: "uid_123").absoluteString
+                == "https://firestore.googleapis.com/v1/projects/my-proj-1/databases/mycluely-store/documents/users/uid_123",
+            "Build exact Firestore document URL for named database mycluely-store"
+        )
+        check(
+            try validStoreService.upsertUserDocumentURL(uid: "uid_123", requireExistingDocument: true).absoluteString
+                == "https://firestore.googleapis.com/v1/projects/my-proj-1/databases/mycluely-store/documents/users/uid_123?currentDocument.exists=true",
+            "Build exact Firestore update-precondition URL for named database mycluely-store"
+        )
+
+        let defaultDBConfig = FirebaseConfig(
+            apiKey: f10MockKey,
+            projectId: "my-proj-1",
+            googleAppId: "1:0:ios:1",
+            clientId: "cid",
+            reversedClientId: "rcid",
+            bundleId: "com.mycluely.test",
+            databaseId: "(default)"
+        )
+        let defaultDBService = FirebaseRESTBackendService(config: defaultDBConfig)
+        check(
+            try defaultDBService.userDocumentURL(uid: "uid_123").absoluteString
+                == "https://firestore.googleapis.com/v1/projects/my-proj-1/databases/(default)/documents/users/uid_123",
+            "Build exact Firestore document URL for (default) database"
+        )
+        check(
+            try defaultDBService.upsertUserDocumentURL(uid: "uid_123", requireExistingDocument: true).absoluteString
+                == "https://firestore.googleapis.com/v1/projects/my-proj-1/databases/(default)/documents/users/uid_123?currentDocument.exists=true",
+            "Build exact Firestore update-precondition URL for (default) database"
+        )
+
+        let invalidUIDs = ["", ".", "..", "a/b", "a\\b", "a..b", "uid?x=1", "uid#frag", "uid space", "uid%2Fb", String(repeating: "u", count: 129)]
+        for badUID in invalidUIDs {
+            var docThrew = false
+            do { _ = try validStoreService.userDocumentURL(uid: badUID) } catch { docThrew = true }
+            var upsertThrew = false
+            do { _ = try validStoreService.upsertUserDocumentURL(uid: badUID, requireExistingDocument: true) } catch { upsertThrew = true }
+            check(docThrew && upsertThrew, "Throw cleanly on invalid Firestore UID: \(badUID)")
+        }
+
+        for badProj in ["proj/evil", "proj..evil", "proj?a=1", "proj#frag", "proj space"] {
+            let badSvc = FirebaseRESTBackendService(config: FirebaseConfig(
+                apiKey: f10MockKey, projectId: badProj, googleAppId: "1", clientId: "c", reversedClientId: "r", bundleId: "b", databaseId: "mycluely-store"
+            ))
+            var docThrew = false
+            do { _ = try badSvc.userDocumentURL(uid: "valid-uid") } catch { docThrew = true }
+            var upsertThrew = false
+            do { _ = try badSvc.upsertUserDocumentURL(uid: "valid-uid", requireExistingDocument: true) } catch { upsertThrew = true }
+            check(docThrew && upsertThrew, "Throw cleanly on invalid projectId in URL builder: \(badProj)")
+        }
+
+        for badDB in ["db/evil", "db..evil", "db?a=1", "db#frag", "db space"] {
+            let badSvc = FirebaseRESTBackendService(config: FirebaseConfig(
+                apiKey: f10MockKey, projectId: "valid-proj", googleAppId: "1", clientId: "c", reversedClientId: "r", bundleId: "b", databaseId: badDB
+            ))
+            var docThrew = false
+            do { _ = try badSvc.userDocumentURL(uid: "valid-uid") } catch { docThrew = true }
+            var upsertThrew = false
+            do { _ = try badSvc.upsertUserDocumentURL(uid: "valid-uid", requireExistingDocument: true) } catch { upsertThrew = true }
+            check(docThrew && upsertThrew, "Throw cleanly on invalid databaseId in URL builder: \(badDB)")
+        }
+        print("PASS: bundle-only FirebaseConfig loading (no CWD fallback) and strict Firestore URL validation without force-unwraps")
     }
 }

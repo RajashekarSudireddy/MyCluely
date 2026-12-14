@@ -30,6 +30,51 @@ public struct FirebaseConfig: Sendable, Equatable {
         self.databaseId = databaseId
     }
 
+    public static func isValidProjectId(_ value: String) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        guard !scalars.isEmpty, scalars.count <= 63 else { return false }
+        func isASCIIAlphaNum(_ s: UnicodeScalar) -> Bool {
+            (s.value >= 0x30 && s.value <= 0x39)
+                || (s.value >= 0x41 && s.value <= 0x5A)
+                || (s.value >= 0x61 && s.value <= 0x7A)
+        }
+        guard isASCIIAlphaNum(scalars[0]) else { return false }
+        return scalars.dropFirst().allSatisfy { isASCIIAlphaNum($0) || $0.value == 0x2D }
+    }
+
+    public static func isValidDatabaseId(_ value: String) -> Bool {
+        if value == "(default)" { return true }
+        let scalars = Array(value.unicodeScalars)
+        guard scalars.count >= 3, scalars.count <= 63 else { return false }
+        func isLowerASCII(_ s: UnicodeScalar) -> Bool {
+            s.value >= 0x61 && s.value <= 0x7A
+        }
+        func isDigitASCII(_ s: UnicodeScalar) -> Bool {
+            s.value >= 0x30 && s.value <= 0x39
+        }
+        guard isLowerASCII(scalars[0]) else { return false }
+        return scalars.dropFirst().allSatisfy { isLowerASCII($0) || isDigitASCII($0) || $0.value == 0x2D }
+    }
+
+    public static func isValidFirestoreUID(_ value: String) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        guard !scalars.isEmpty, scalars.count <= 128 else { return false }
+        guard value != ".", value != "..", !value.contains("..") else { return false }
+        return scalars.allSatisfy { s in
+            guard s.value >= 0x21 && s.value <= 0x7E else { return false }
+            switch s.value {
+            case 0x2F, // '/'
+                 0x5C, // '\'
+                 0x3F, // '?'
+                 0x23, // '#'
+                 0x25: // '%'
+                return false
+            default:
+                return true
+            }
+        }
+    }
+
     public static func load(from plistData: Data, databaseId: String? = nil) throws -> FirebaseConfig {
         let raw = try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)
         guard let dict = raw as? [String: Any] else {
@@ -49,6 +94,12 @@ public struct FirebaseConfig: Sendable, Equatable {
         guard !apiKey.isEmpty, !projectId.isEmpty else {
             throw AuthError.backendError("Firebase configuration is missing API_KEY or PROJECT_ID.")
         }
+        guard isValidProjectId(projectId) else {
+            throw AuthError.backendError("Invalid Firebase PROJECT_ID in configuration.")
+        }
+        guard isValidDatabaseId(resolvedDatabaseId) else {
+            throw AuthError.backendError("Invalid Firestore database identifier in configuration.")
+        }
 
         return FirebaseConfig(
             apiKey: apiKey,
@@ -61,44 +112,55 @@ public struct FirebaseConfig: Sendable, Equatable {
         )
     }
 
-    public static func loadDefault() -> FirebaseConfig? {
+    public static func load(fromPlistURL plistURL: URL, databaseId: String? = nil) -> FirebaseConfig? {
+        guard FileManager.default.isReadableFile(atPath: plistURL.path),
+              let plistData = try? Data(contentsOf: plistURL),
+              let config = try? load(from: plistData, databaseId: databaseId),
+              isValidProjectId(config.projectId),
+              isValidDatabaseId(config.databaseId) else {
+            return nil
+        }
+        return config
+    }
+
+    public static func loadDefault(bundle: Bundle = .main) -> FirebaseConfig? {
         let plistCandidates: [URL?] = [
-            Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist"),
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/GoogleService-Info.plist"),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("Resources/GoogleService-Info.plist")
+            bundle.url(forResource: "GoogleService-Info", withExtension: "plist"),
+            bundle.bundleURL.appendingPathComponent("Contents/Resources/GoogleService-Info.plist")
         ]
 
-        guard let plistURL = plistCandidates.compactMap({ $0 }).first(where: { FileManager.default.isReadableFile(atPath: $0.path) }),
-              let plistData = try? Data(contentsOf: plistURL) else {
+        guard let plistURL = plistCandidates.compactMap({ $0 }).first(where: { FileManager.default.isReadableFile(atPath: $0.path) }) else {
             return nil
         }
 
-        let configuredDatabaseId = loadConfiguredDatabaseId()
-        return try? load(from: plistData, databaseId: configuredDatabaseId)
+        let configuredDatabaseId = loadConfiguredDatabaseId(bundle: bundle)
+        return load(fromPlistURL: plistURL, databaseId: configuredDatabaseId)
     }
 
-    private static func loadConfiguredDatabaseId() -> String? {
+    public static func loadConfiguredDatabaseId(bundle: Bundle = .main) -> String? {
         let configCandidates: [URL?] = [
-            Bundle.main.url(forResource: "firebase", withExtension: "json"),
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/firebase.json"),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("firebase.json")
+            bundle.url(forResource: "firebase", withExtension: "json"),
+            bundle.bundleURL.appendingPathComponent("Contents/Resources/firebase.json")
         ]
         for url in configCandidates.compactMap({ $0 }) {
-            guard FileManager.default.isReadableFile(atPath: url.path),
-                  let data = try? Data(contentsOf: url),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let firestore = json["firestore"] as? [String: Any],
-                  let db = firestore["database"] as? String else {
-                continue
-            }
-            let trimmed = db.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return trimmed
+            if let db = loadConfiguredDatabaseId(fromConfigURL: url) {
+                return db
             }
         }
         return nil
+    }
+
+    public static func loadConfiguredDatabaseId(fromConfigURL configURL: URL) -> String? {
+        guard FileManager.default.isReadableFile(atPath: configURL.path),
+              let data = try? Data(contentsOf: configURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let firestore = json["firestore"] as? [String: Any],
+              let db = firestore["database"] as? String else {
+            return nil
+        }
+        let trimmed = db.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidDatabaseId(trimmed) else { return nil }
+        return trimmed
     }
 }
 
@@ -471,7 +533,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
         let fallbackName = normalizedEmail.components(separatedBy: "@").first ?? "User"
         let effectiveName = boundedDisplayName(displayName.isEmpty ? fallbackName : displayName)
 
-        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signUp")!
+        let url = try Self.makeEndpointURL("https://identitytoolkit.googleapis.com/v1/accounts:signUp")
         let response: SignUpResponse = try await postIdentityToolkit(
             url: url,
             body: SignUpRequest(email: normalizedEmail, password: password, returnSecureToken: true),
@@ -493,7 +555,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
                 let refreshToken: String?
                 let expiresIn: String?
             }
-            let updateURL = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:update")!
+            let updateURL = try Self.makeEndpointURL("https://identitytoolkit.googleapis.com/v1/accounts:update")
             if let updated: UpdateProfileResponse = try? await postIdentityToolkit(
                 url: updateURL,
                 body: UpdateProfileRequest(idToken: activeIdToken, displayName: effectiveName, returnSecureToken: true),
@@ -526,7 +588,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             let requestType: String
             let idToken: String
         }
-        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode")!
+        let url = try Self.makeEndpointURL("https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode")
         let _: EmptyPayload = try await postIdentityToolkit(
             url: url,
             body: SendOobCodeRequest(requestType: "VERIFY_EMAIL", idToken: idToken),
@@ -550,7 +612,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
         }
 
         let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword")!
+        let url = try Self.makeEndpointURL("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword")
         let response: SignInResponse = try await postIdentityToolkit(
             url: url,
             body: SignInRequest(email: normalizedEmail, password: password, returnSecureToken: true),
@@ -621,7 +683,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             throw AuthError.googleAuthFailed("Missing Google OAuth credential token.")
         }
 
-        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp")!
+        let url = try Self.makeEndpointURL("https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp")
         let response: SignInWithIdpResponse = try await postIdentityToolkit(
             url: url,
             body: SignInWithIdpRequest(
@@ -664,7 +726,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             let user_id: String?
         }
 
-        let url = URL(string: "https://securetoken.googleapis.com/v1/token")!
+        let url = try Self.makeEndpointURL("https://securetoken.googleapis.com/v1/token")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -719,7 +781,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             let idToken: String
         }
         struct EmptyResponse: Decodable {}
-        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:delete")!
+        let url = try Self.makeEndpointURL("https://identitytoolkit.googleapis.com/v1/accounts:delete")
         let _: EmptyResponse = try await postIdentityToolkit(
             url: url,
             body: DeleteRequest(idToken: idToken),
@@ -730,7 +792,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
     // MARK: - Cloud Firestore REST
 
     public func fetchUserDocument(uid: String, idToken: String) async throws -> FirebaseUserDocument? {
-        let url = userDocumentURL(uid: uid)
+        let url = try userDocumentURL(uid: uid)
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
@@ -745,16 +807,21 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
         return try decodeFirestoreUserDocument(from: data, fallbackUid: uid)
     }
 
-    public func upsertUserDocumentURL(uid: String, requireExistingDocument: Bool) -> URL {
-        let baseURL = userDocumentURL(uid: uid)
-        guard requireExistingDocument,
-              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+    public func upsertUserDocumentURL(uid: String, requireExistingDocument: Bool) throws -> URL {
+        let baseURL = try userDocumentURL(uid: uid)
+        guard requireExistingDocument else {
             return baseURL
+        }
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw AuthError.backendError("Could not construct Firestore update URL.")
         }
         var queryItems = components.queryItems ?? []
         queryItems.append(URLQueryItem(name: "currentDocument.exists", value: "true"))
         components.queryItems = queryItems
-        return components.url ?? baseURL
+        guard let url = components.url else {
+            throw AuthError.backendError("Could not construct Firestore update URL.")
+        }
+        return url
     }
 
     public func upsertUserDocument(
@@ -762,7 +829,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
         idToken: String,
         requireExistingDocument: Bool = false
     ) async throws {
-        let url = upsertUserDocumentURL(uid: document.uid, requireExistingDocument: requireExistingDocument)
+        let url = try upsertUserDocumentURL(uid: document.uid, requireExistingDocument: requireExistingDocument)
         var request = URLRequest(url: url)
         request.httpMethod = "PATCH"
         request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
@@ -776,7 +843,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
     }
 
     public func deleteUserDocument(uid: String, idToken: String) async throws {
-        let url = userDocumentURL(uid: uid)
+        let url = try userDocumentURL(uid: uid)
         var request = URLRequest(url: url)
         request.httpMethod = "DELETE"
         request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
@@ -811,7 +878,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
         struct LookupRequest: Encodable {
             let idToken: String
         }
-        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:lookup")!
+        let url = try Self.makeEndpointURL("https://identitytoolkit.googleapis.com/v1/accounts:lookup")
         let decoded: LookupResponse = try await postIdentityToolkit(
             url: url,
             body: LookupRequest(idToken: idToken),
@@ -868,10 +935,38 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
         }
     }
 
-    private func userDocumentURL(uid: String) -> URL {
-        let encodedDB = config.databaseId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "(default)"
-        let encodedUID = uid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? uid
-        return URL(string: "https://firestore.googleapis.com/v1/projects/\(config.projectId)/databases/\(encodedDB)/documents/users/\(encodedUID)")!
+    private static func makeEndpointURL(_ raw: String) throws -> URL {
+        guard let url = URL(string: raw) else {
+            throw AuthError.backendError("Invalid Firebase endpoint URL.")
+        }
+        return url
+    }
+
+    public func userDocumentURL(uid: String) throws -> URL {
+        guard FirebaseConfig.isValidProjectId(config.projectId) else {
+            throw AuthError.backendError("Invalid Firebase project identifier.")
+        }
+        guard FirebaseConfig.isValidDatabaseId(config.databaseId) else {
+            throw AuthError.backendError("Invalid Firestore database identifier.")
+        }
+        guard FirebaseConfig.isValidFirestoreUID(uid) else {
+            throw AuthError.backendError("Invalid Firestore user identifier.")
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "firestore.googleapis.com"
+        components.path = "/v1"
+        guard let baseURL = components.url else {
+            throw AuthError.backendError("Could not construct Firestore base URL.")
+        }
+        return baseURL
+            .appendingPathComponent("projects", isDirectory: false)
+            .appendingPathComponent(config.projectId, isDirectory: false)
+            .appendingPathComponent("databases", isDirectory: false)
+            .appendingPathComponent(config.databaseId, isDirectory: false)
+            .appendingPathComponent("documents", isDirectory: false)
+            .appendingPathComponent("users", isDirectory: false)
+            .appendingPathComponent(uid, isDirectory: false)
     }
 
     public static func mapFirestoreHTTPStatus(_ statusCode: Int, fallbackMessage: String) -> AuthError {
