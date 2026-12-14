@@ -113,6 +113,19 @@ public struct FirebaseAuthSession: Codable, Equatable, Sendable {
     public var idToken: String
     public var refreshToken: String
     public var expiresAt: Date
+    public var emailVerified: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case uid
+        case email
+        case displayName
+        case avatarUrl
+        case authProvider
+        case idToken
+        case refreshToken
+        case expiresAt
+        case emailVerified
+    }
 
     public init(
         uid: String,
@@ -122,7 +135,8 @@ public struct FirebaseAuthSession: Codable, Equatable, Sendable {
         authProvider: AuthProvider,
         idToken: String,
         refreshToken: String,
-        expiresAt: Date
+        expiresAt: Date,
+        emailVerified: Bool = false
     ) {
         self.uid = uid
         self.email = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -132,6 +146,22 @@ public struct FirebaseAuthSession: Codable, Equatable, Sendable {
         self.idToken = idToken
         self.refreshToken = refreshToken
         self.expiresAt = expiresAt
+        self.emailVerified = emailVerified
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.uid = try container.decode(String.self, forKey: .uid)
+        self.email = try container.decode(String.self, forKey: .email)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        self.displayName = try container.decode(String.self, forKey: .displayName)
+        self.avatarUrl = try container.decodeIfPresent(String.self, forKey: .avatarUrl)
+        self.authProvider = try container.decode(AuthProvider.self, forKey: .authProvider)
+        self.idToken = try container.decode(String.self, forKey: .idToken)
+        self.refreshToken = try container.decode(String.self, forKey: .refreshToken)
+        self.expiresAt = try container.decode(Date.self, forKey: .expiresAt)
+        self.emailVerified = try container.decodeIfPresent(Bool.self, forKey: .emailVerified) ?? false
     }
 
     public var isExpired: Bool {
@@ -191,7 +221,12 @@ public struct SyncedUserSettings: Codable, Equatable, Sendable {
 }
 
 public struct EncryptedCloudCredentials: Codable, Equatable, Sendable {
-    public static let currentAlgorithm = "aes-gcm-hkdf-sha256-v1"
+    public static let legacyV1Algorithm = "aes-gcm-hkdf-sha256-v1"
+    public static let currentAlgorithm = "aes-gcm-hkdf-sha256-v2"
+
+    private static let geminiFieldName = "gemini"
+    private static let openaiFieldName = "openai"
+    private static let openrouterFieldName = "openrouter"
 
     public var geminiCiphertext: String
     public var openaiCiphertext: String
@@ -224,9 +259,9 @@ public struct EncryptedCloudCredentials: Codable, Equatable, Sendable {
         let trimmedGemini = geminiApiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedOpenAI = openaiApiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedOpenRouter = openRouterApiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let geminiCiphertext = try encryptString(trimmedGemini, uid: uid, projectId: projectId)
-        let openaiCiphertext = try encryptString(trimmedOpenAI, uid: uid, projectId: projectId)
-        let openrouterCiphertext = try encryptString(trimmedOpenRouter, uid: uid, projectId: projectId)
+        let geminiCiphertext = try encryptStringV2(trimmedGemini, uid: uid, projectId: projectId, fieldName: geminiFieldName)
+        let openaiCiphertext = try encryptStringV2(trimmedOpenAI, uid: uid, projectId: projectId, fieldName: openaiFieldName)
+        let openrouterCiphertext = try encryptStringV2(trimmedOpenRouter, uid: uid, projectId: projectId, fieldName: openrouterFieldName)
         return EncryptedCloudCredentials(
             geminiCiphertext: geminiCiphertext,
             openaiCiphertext: openaiCiphertext,
@@ -237,12 +272,21 @@ public struct EncryptedCloudCredentials: Codable, Equatable, Sendable {
     }
 
     public func decrypt(uid: String, projectId: String) throws -> (geminiApiKey: String?, openaiApiKey: String?, openRouterApiKey: String?) {
-        guard algorithm == Self.currentAlgorithm else {
+        let gemini: String
+        let openAI: String
+        let openRouter: String
+        switch algorithm {
+        case Self.currentAlgorithm:
+            gemini = try Self.decryptStringV2(geminiCiphertext, uid: uid, projectId: projectId, fieldName: Self.geminiFieldName)
+            openAI = try Self.decryptStringV2(openaiCiphertext, uid: uid, projectId: projectId, fieldName: Self.openaiFieldName)
+            openRouter = try Self.decryptStringV2(openrouterCiphertext, uid: uid, projectId: projectId, fieldName: Self.openrouterFieldName)
+        case Self.legacyV1Algorithm:
+            gemini = try Self.decryptStringV1(geminiCiphertext, uid: uid, projectId: projectId)
+            openAI = try Self.decryptStringV1(openaiCiphertext, uid: uid, projectId: projectId)
+            openRouter = try Self.decryptStringV1(openrouterCiphertext, uid: uid, projectId: projectId)
+        default:
             throw AuthError.backendError("Unsupported cloud credential encryption algorithm.")
         }
-        let gemini = try Self.decryptString(geminiCiphertext, uid: uid, projectId: projectId)
-        let openAI = try Self.decryptString(openaiCiphertext, uid: uid, projectId: projectId)
-        let openRouter = try Self.decryptString(openrouterCiphertext, uid: uid, projectId: projectId)
         return (
             geminiApiKey: gemini.isEmpty ? nil : gemini,
             openaiApiKey: openAI.isEmpty ? nil : openAI,
@@ -250,30 +294,68 @@ public struct EncryptedCloudCredentials: Codable, Equatable, Sendable {
         )
     }
 
-    private static func deriveKey(uid: String, projectId: String) -> SymmetricKey {
+    private static func deriveKeyV1(uid: String, projectId: String) -> SymmetricKey {
         let ikm = SymmetricKey(data: Data("\(projectId):\(uid)".utf8))
         let salt = Data("com.mycluely.cloud-credentials.v1".utf8)
         let info = Data("aes-gcm-256".utf8)
         return HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt, info: info, outputByteCount: 32)
     }
 
-    private static func encryptString(_ plaintext: String, uid: String, projectId: String) throws -> String {
+    private static func deriveKeyV2(uid: String, projectId: String, fieldName: String) -> SymmetricKey {
+        let ikm = SymmetricKey(data: Data("\(projectId):\(uid)".utf8))
+        let salt = Data("com.mycluely.cloud-credentials.v2".utf8)
+        let info = Data(("aes-gcm-256:" + fieldName).utf8)
+        return HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt, info: info, outputByteCount: 32)
+    }
+
+    private static func associatedDataV2(uid: String, projectId: String, fieldName: String) -> Data {
+        Data("\(projectId)|\(uid)|\(fieldName)|\(currentAlgorithm)".utf8)
+    }
+
+    private static func encryptStringV2(
+        _ plaintext: String,
+        uid: String,
+        projectId: String,
+        fieldName: String
+    ) throws -> String {
         guard !plaintext.isEmpty else { return "" }
-        let key = deriveKey(uid: uid, projectId: projectId)
-        let sealed = try AES.GCM.seal(Data(plaintext.utf8), using: key)
+        let key = deriveKeyV2(uid: uid, projectId: projectId, fieldName: fieldName)
+        let aad = associatedDataV2(uid: uid, projectId: projectId, fieldName: fieldName)
+        let sealed = try AES.GCM.seal(Data(plaintext.utf8), using: key, authenticating: aad)
         guard let combined = sealed.combined else {
             throw AuthError.backendError("Could not encode encrypted cloud credentials.")
         }
         return combined.base64EncodedString()
     }
 
-    private static func decryptString(_ ciphertext: String, uid: String, projectId: String) throws -> String {
+    private static func decryptStringV2(
+        _ ciphertext: String,
+        uid: String,
+        projectId: String,
+        fieldName: String
+    ) throws -> String {
         let trimmed = ciphertext.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         guard let data = Data(base64Encoded: trimmed) else {
             throw AuthError.backendError("Stored cloud credentials are malformed.")
         }
-        let key = deriveKey(uid: uid, projectId: projectId)
+        let key = deriveKeyV2(uid: uid, projectId: projectId, fieldName: fieldName)
+        let aad = associatedDataV2(uid: uid, projectId: projectId, fieldName: fieldName)
+        let sealedBox = try AES.GCM.SealedBox(combined: data)
+        let decrypted = try AES.GCM.open(sealedBox, using: key, authenticating: aad)
+        guard let string = String(data: decrypted, encoding: .utf8) else {
+            throw AuthError.backendError("Decrypted cloud credentials are invalid UTF-8.")
+        }
+        return string
+    }
+
+    private static func decryptStringV1(_ ciphertext: String, uid: String, projectId: String) throws -> String {
+        let trimmed = ciphertext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard let data = Data(base64Encoded: trimmed) else {
+            throw AuthError.backendError("Stored cloud credentials are malformed.")
+        }
+        let key = deriveKeyV1(uid: uid, projectId: projectId)
         let sealedBox = try AES.GCM.SealedBox(combined: data)
         let decrypted = try AES.GCM.open(sealedBox, using: key)
         guard let string = String(data: decrypted, encoding: .utf8) else {
@@ -331,6 +413,7 @@ public protocol FirebaseBackendClient: Sendable {
         accessToken: String?,
         fallbackIdentity: GoogleUserIdentity
     ) async throws -> FirebaseAuthSession
+    func sendEmailVerification(idToken: String) async throws
     func refreshSession(refreshToken: String) async throws -> FirebaseAuthSession
     func deleteAuthAccount(idToken: String) async throws
     func fetchUserDocument(uid: String, idToken: String) async throws -> FirebaseUserDocument?
@@ -416,6 +499,8 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             }
         }
 
+        try await sendEmailVerification(idToken: activeIdToken)
+
         let ttl = TimeInterval(activeExpiresIn ?? "") ?? 3600
         return FirebaseAuthSession(
             uid: response.localId,
@@ -425,7 +510,21 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             authProvider: .emailPassword,
             idToken: activeIdToken,
             refreshToken: activeRefreshToken,
-            expiresAt: Date().addingTimeInterval(ttl)
+            expiresAt: Date().addingTimeInterval(ttl),
+            emailVerified: false
+        )
+    }
+
+    public func sendEmailVerification(idToken: String) async throws {
+        struct SendOobCodeRequest: Encodable {
+            let requestType: String
+            let idToken: String
+        }
+        let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode")!
+        let _: EmptyPayload = try await postIdentityToolkit(
+            url: url,
+            body: SendOobCodeRequest(requestType: "VERIFY_EMAIL", idToken: idToken),
+            defaultProvider: .emailPassword
         )
     }
 
@@ -452,15 +551,21 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             defaultProvider: .emailPassword
         )
 
-        let resolvedEmail = (response.email ?? normalizedEmail).lowercased()
+        let lookup = try await lookupAccount(idToken: response.idToken)
+        guard lookup?.emailVerified == true else {
+            try? await sendEmailVerification(idToken: response.idToken)
+            throw AuthError.emailNotVerified
+        }
+
+        let resolvedEmail = (lookup?.email ?? response.email ?? normalizedEmail)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         let fallbackName = resolvedEmail.components(separatedBy: "@").first ?? "User"
         var resolvedName = response.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var resolvedAvatar: String?
-
-        if resolvedName.isEmpty, let lookup = try? await lookupAccount(idToken: response.idToken) {
-            resolvedName = lookup.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            resolvedAvatar = lookup.photoUrl
+        if resolvedName.isEmpty {
+            resolvedName = lookup?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
+        let resolvedAvatar = lookup?.photoUrl
 
         let ttl = TimeInterval(response.expiresIn ?? "") ?? 3600
         return FirebaseAuthSession(
@@ -471,7 +576,8 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             authProvider: .emailPassword,
             idToken: response.idToken,
             refreshToken: response.refreshToken,
-            expiresAt: Date().addingTimeInterval(ttl)
+            expiresAt: Date().addingTimeInterval(ttl),
+            emailVerified: true
         )
     }
 
@@ -521,7 +627,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             defaultProvider: .google
         )
 
-        if let verified = response.emailVerified, !verified {
+        guard response.emailVerified == true else {
             throw AuthError.googleAuthFailed("Google did not verify this account's email address.")
         }
 
@@ -539,7 +645,8 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             authProvider: .google,
             idToken: response.idToken,
             refreshToken: response.refreshToken,
-            expiresAt: Date().addingTimeInterval(ttl)
+            expiresAt: Date().addingTimeInterval(ttl),
+            emailVerified: true
         )
     }
 
@@ -572,25 +679,32 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             throw AuthError.backendError("Invalid Firebase token refresh response.")
         }
 
-        let lookup = try? await lookupAccount(idToken: decoded.id_token)
-        let uid = decoded.user_id ?? lookup?.localId ?? ""
-        let email = lookup?.email?.lowercased() ?? ""
-        let provider: AuthProvider = (lookup?.providerUserInfo?.contains(where: { $0.providerId == "google.com" }) == true)
+        guard let lookup = try await lookupAccount(idToken: decoded.id_token) else {
+            throw AuthError.backendError("Could not verify refreshed Firebase account.")
+        }
+        let isEmailVerified = lookup.emailVerified ?? false
+        guard isEmailVerified else {
+            throw AuthError.emailNotVerified
+        }
+        let uid = decoded.user_id ?? lookup.localId
+        let email = lookup.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let provider: AuthProvider = (lookup.providerUserInfo?.contains(where: { $0.providerId == "google.com" }) == true)
             ? .google
             : .emailPassword
         let fallbackName = email.components(separatedBy: "@").first ?? "User"
-        let displayName = boundedDisplayName((lookup?.displayName?.isEmpty == false ? lookup?.displayName : nil) ?? fallbackName)
+        let displayName = boundedDisplayName((lookup.displayName?.isEmpty == false ? lookup.displayName : nil) ?? fallbackName)
         let ttl = TimeInterval(decoded.expires_in ?? "") ?? 3600
 
         return FirebaseAuthSession(
             uid: uid,
             email: email,
             displayName: displayName,
-            avatarUrl: sanitizedHttpURL(lookup?.photoUrl),
+            avatarUrl: sanitizedHttpURL(lookup.photoUrl),
             authProvider: provider,
             idToken: decoded.id_token,
             refreshToken: decoded.refresh_token,
-            expiresAt: Date().addingTimeInterval(ttl)
+            expiresAt: Date().addingTimeInterval(ttl),
+            emailVerified: isEmailVerified
         )
     }
 
@@ -665,6 +779,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
             let email: String?
             let displayName: String?
             let photoUrl: String?
+            let emailVerified: Bool?
             let providerUserInfo: [ProviderInfo]?
         }
         let users: [UserRecord]?
@@ -885,7 +1000,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
                 geminiCiphertext: Self.stringField("geminiCiphertext", in: credFields) ?? "",
                 openaiCiphertext: Self.stringField("openaiCiphertext", in: credFields) ?? "",
                 openrouterCiphertext: Self.stringField("openrouterCiphertext", in: credFields) ?? "",
-                algorithm: Self.stringField("algorithm", in: credFields) ?? EncryptedCloudCredentials.currentAlgorithm,
+                algorithm: Self.stringField("algorithm", in: credFields) ?? "",
                 updatedAt: Self.timestampField("updatedAt", in: credFields) ?? updatedAt
             )
         }

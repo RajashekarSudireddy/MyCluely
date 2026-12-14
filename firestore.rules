@@ -12,16 +12,18 @@ service cloud.firestore {
     // Collection: users
     // Document ID: {userId} (must match Firebase Auth request.auth.uid)
     // Access Pattern:
-    //   - get, create, update, delete: Owner only (request.auth.uid == userId)
+    //   - get, create, update, delete: Verified owner only
+    //       (request.auth != null && request.auth.uid == userId && request.auth.token.email_verified == true)
     //   - list: Explicitly denied to prevent user enumeration
     //   - All other collections and subcollections: Explicitly denied
     //
     // Fields:
     //   - uid: string (required, immutable on update, must equal userId, 1..128 chars)
-    //   - email: string (required, valid email format, 3..320 chars)
+    //   - email: string (required, valid email format, 3..320 chars, matches request.auth.token.email case-insensitively)
     //   - displayName: string (required, 1..120 chars)
     //   - avatarUrl: string | null (optional, http/https URL, 1..2048 chars if string)
-    //   - authProvider: string (required, in ['emailPassword', 'google', 'Email & Password', 'Google'])
+    //   - authProvider: string (required, immutable on update, bound to request.auth.token.firebase.sign_in_provider:
+    //       'Google' iff 'google.com', 'Email & Password' iff 'password')
     //   - settings: map (optional, bounded keys only):
     //       - audioSource: string (optional, in ['System Audio', 'Microphone', 'System + Mic', 'systemAudio', 'microphone', 'both'])
     //       - aiProvider: string (optional, in ['Google Gemini Live', 'OpenAI Live (gpt-live-1)', 'OpenAI Live (gpt-live-1.1)', 'OpenRouter', 'gemini', 'openAI', 'openai', 'openRouter', 'openrouter'])
@@ -37,7 +39,7 @@ service cloud.firestore {
     //       - geminiCiphertext: string (optional, 0..4096 chars)
     //       - openaiCiphertext: string (optional, 0..4096 chars)
     //       - openrouterCiphertext: string (optional, 0..4096 chars)
-    //       - algorithm: string (optional, 1..64 chars)
+    //       - algorithm: string (optional, in ['aes-gcm-hkdf-sha256-v1', 'aes-gcm-hkdf-sha256-v2'])
     //       - updatedAt: timestamp (optional)
     //   - createdAt: timestamp (required, immutable on update if present in resource.data)
     //   - updatedAt: timestamp (required)
@@ -54,9 +56,12 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Check if the authenticated user owns the document path
+    // Check if the authenticated user has a verified email and owns the document path
     function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
+      return isAuthenticated() &&
+        request.auth.uid == userId &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true;
     }
 
     // Verify UID hasn't been tampered with on create
@@ -75,6 +80,13 @@ service cloud.firestore {
     function createdAtNotModified() {
       return !('createdAt' in resource.data) ||
         request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    // Ensure authProvider field is not modified on update
+    function authProviderNotModified() {
+      return 'authProvider' in resource.data &&
+        'authProvider' in request.resource.data &&
+        request.resource.data.authProvider == resource.data.authProvider;
     }
 
     // Validate required fields exist on the resulting document
@@ -100,6 +112,14 @@ service cloud.firestore {
         email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
     }
 
+    // Validate that email matches the authenticated Firebase Auth token email
+    function matchesAuthEmail(email) {
+      return 'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        email is string &&
+        email.lower() == request.auth.token.email.lower();
+    }
+
     // Validate URL format (must start with https:// or http://)
     function isValidUrl(url) {
       return url is string &&
@@ -117,7 +137,15 @@ service cloud.firestore {
 
     function isValidAuthProvider(provider) {
       return provider is string &&
-        provider in ['emailPassword', 'google', 'Email & Password', 'Google'];
+        'firebase' in request.auth.token &&
+        request.auth.token.firebase is map &&
+        'sign_in_provider' in request.auth.token.firebase &&
+        (
+          (provider == 'Google' &&
+            request.auth.token.firebase.sign_in_provider == 'google.com') ||
+          (provider == 'Email & Password' &&
+            request.auth.token.firebase.sign_in_provider == 'password')
+        );
     }
 
     function isValidAvatarUrl(data) {
@@ -173,7 +201,9 @@ service cloud.firestore {
         (!('geminiCiphertext' in creds) || isValidString(creds.geminiCiphertext, 0, 4096)) &&
         (!('openaiCiphertext' in creds) || isValidString(creds.openaiCiphertext, 0, 4096)) &&
         (!('openrouterCiphertext' in creds) || isValidString(creds.openrouterCiphertext, 0, 4096)) &&
-        (!('algorithm' in creds) || isValidString(creds.algorithm, 1, 64)) &&
+        (!('algorithm' in creds) ||
+          (isValidString(creds.algorithm, 1, 64) &&
+           creds.algorithm in ['aes-gcm-hkdf-sha256-v1', 'aes-gcm-hkdf-sha256-v2'])) &&
         (!('updatedAt' in creds) || creds.updatedAt is timestamp);
     }
 
@@ -202,6 +232,7 @@ service cloud.firestore {
         isValidString(data.uid, 1, 128) &&
         data.uid == userId &&
         isValidEmail(data.email) &&
+        matchesAuthEmail(data.email) &&
         isValidString(data.displayName, 1, 120) &&
         isValidAvatarUrl(data) &&
         isValidAuthProvider(data.authProvider) &&
@@ -227,6 +258,7 @@ service cloud.firestore {
       allow update: if isOwner(userId) &&
         uidNotModified() &&
         createdAtNotModified() &&
+        authProviderNotModified() &&
         isValidUser(request.resource.data, userId);
 
       allow delete: if isOwner(userId);

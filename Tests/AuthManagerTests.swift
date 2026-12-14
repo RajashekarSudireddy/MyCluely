@@ -27,6 +27,9 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     let projectId = "mock-firebase-project"
     private let lock = NSLock()
     var passwordsByEmail: [String: String] = [:]
+    var verifiedEmails: Set<String> = []
+    var verificationEmailsSent: [String] = []
+    var overrideUidByEmail: [String: String] = [:]
     var sessionsByUid: [String: FirebaseAuthSession] = [:]
     var documentsByUid: [String: FirebaseUserDocument] = [:]
     var refreshCount = 0
@@ -40,13 +43,45 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
         return try body()
     }
 
+    func markEmailVerified(_ email: String) {
+        syncLocked {
+            let normalized = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            verifiedEmails.insert(normalized)
+            for (uid, var session) in sessionsByUid where session.email == normalized {
+                session.emailVerified = true
+                sessionsByUid[uid] = session
+            }
+        }
+    }
+
+    func markEmailUnverified(_ email: String) {
+        syncLocked {
+            let normalized = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            verifiedEmails.remove(normalized)
+            for (uid, var session) in sessionsByUid where session.email == normalized {
+                session.emailVerified = false
+                sessionsByUid[uid] = session
+            }
+        }
+    }
+
+    func sendEmailVerification(idToken: String) async throws {
+        syncLocked {
+            if let session = sessionsByUid.values.first(where: { $0.idToken == idToken }) {
+                verificationEmailsSent.append(session.email)
+            } else {
+                verificationEmailsSent.append("unknown")
+            }
+        }
+    }
+
     func signUp(email: String, password: String, displayName: String) async throws -> FirebaseAuthSession {
-        try syncLocked {
+        let session = try syncLocked { () -> FirebaseAuthSession in
             let normalized = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if passwordsByEmail[normalized] != nil {
                 throw AuthError.userAlreadyExists
             }
-            let uid = "uid-" + normalized.replacingOccurrences(of: "@", with: "-")
+            let uid = overrideUidByEmail[normalized] ?? ("uid-" + normalized.replacingOccurrences(of: "@", with: "-"))
             passwordsByEmail[normalized] = password
             let issuedIdToken = ["id", "token", uid, "1"].joined(separator: "-")
             let issuedRefreshToken = ["refresh", "token", uid].joined(separator: "-")
@@ -57,15 +92,18 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
                 authProvider: .emailPassword,
                 idToken: issuedIdToken,
                 refreshToken: issuedRefreshToken,
-                expiresAt: Date().addingTimeInterval(3600)
+                expiresAt: Date().addingTimeInterval(3600),
+                emailVerified: false
             )
             sessionsByUid[uid] = session
             return session
         }
+        try await sendEmailVerification(idToken: session.idToken)
+        return session
     }
 
     func signIn(email: String, password: String) async throws -> FirebaseAuthSession {
-        try syncLocked {
+        let (session, isVerified) = try syncLocked { () -> (FirebaseAuthSession, Bool) in
             if let err = failNextSignInError {
                 failNextSignInError = nil
                 throw err
@@ -77,8 +115,9 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
             guard storedPassword == password else {
                 throw AuthError.incorrectPassword
             }
-            let uid = "uid-" + normalized.replacingOccurrences(of: "@", with: "-")
+            let uid = overrideUidByEmail[normalized] ?? ("uid-" + normalized.replacingOccurrences(of: "@", with: "-"))
             let existing = sessionsByUid[uid]
+            let verified = verifiedEmails.contains(normalized)
             let issuedIdToken = ["id", "token", uid, "2"].joined(separator: "-")
             let issuedRefreshToken = ["refresh", "token", uid].joined(separator: "-")
             let session = FirebaseAuthSession(
@@ -88,11 +127,17 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
                 authProvider: .emailPassword,
                 idToken: issuedIdToken,
                 refreshToken: issuedRefreshToken,
-                expiresAt: Date().addingTimeInterval(3600)
+                expiresAt: Date().addingTimeInterval(3600),
+                emailVerified: verified
             )
             sessionsByUid[uid] = session
-            return session
+            return (session, verified)
         }
+        guard isVerified else {
+            try? await sendEmailVerification(idToken: session.idToken)
+            throw AuthError.emailNotVerified
+        }
+        return session
     }
 
     func signInWithGoogle(
@@ -104,10 +149,14 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
             guard (idToken != nil && !idToken!.isEmpty) || (accessToken != nil && !accessToken!.isEmpty) else {
                 throw AuthError.googleAuthFailed("Missing Google OAuth credential token.")
             }
+            guard fallbackIdentity.emailVerified else {
+                throw AuthError.googleAuthFailed("Google did not verify this account's email address.")
+            }
             let normalized = fallbackIdentity.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let uid = "google-uid-" + fallbackIdentity.subjectId
+            let uid = overrideUidByEmail[normalized] ?? ("google-uid-" + fallbackIdentity.subjectId)
             let issuedIdToken = ["id", "token", uid, "1"].joined(separator: "-")
             let issuedRefreshToken = ["refresh", "token", uid].joined(separator: "-")
+            verifiedEmails.insert(normalized)
             let session = FirebaseAuthSession(
                 uid: uid,
                 email: normalized,
@@ -116,7 +165,8 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
                 authProvider: .google,
                 idToken: issuedIdToken,
                 refreshToken: issuedRefreshToken,
-                expiresAt: Date().addingTimeInterval(3600)
+                expiresAt: Date().addingTimeInterval(3600),
+                emailVerified: true
             )
             sessionsByUid[uid] = session
             return session
@@ -129,9 +179,13 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
             guard let existing = sessionsByUid.values.first(where: { $0.refreshToken == refreshToken }) else {
                 throw AuthError.backendError("Your session expired. Please sign in again.")
             }
+            guard verifiedEmails.contains(existing.email) else {
+                throw AuthError.emailNotVerified
+            }
             var updated = existing
             updated.idToken = "refreshed-token-\(refreshCount)"
             updated.expiresAt = Date().addingTimeInterval(3600)
+            updated.emailVerified = true
             sessionsByUid[existing.uid] = updated
             return updated
         }
@@ -142,6 +196,7 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
             if let session = sessionsByUid.values.first(where: { $0.idToken == idToken }) {
                 sessionsByUid.removeValue(forKey: session.uid)
                 passwordsByEmail.removeValue(forKey: session.email)
+                verifiedEmails.remove(session.email)
                 deletedUids.append(session.uid)
             }
         }
@@ -430,10 +485,17 @@ struct AuthManagerTestsRunner {
         check(fbManagerA.isFirebaseConfigured, "AuthManager reports Firebase configured when backend provided")
 
         let fbEmail = ["clouduser", "example.com"].joined(separator: "@")
-        try await fbManagerA.signUpWithEmail(email: fbEmail, password: password, confirmPassword: password, displayName: "Cloud User")
-        check(fbManagerA.isAuthenticated && fbManagerA.firebaseSession != nil, "Firebase email sign-up establishes session")
+        do {
+            try await fbManagerA.signUpWithEmail(email: fbEmail, password: password, confirmPassword: password, displayName: "Cloud User")
+            preconditionFailure("Unverified Firebase email sign-up must require email verification before authenticating")
+        } catch AuthError.emailVerificationRequired { }
+        check(!fbManagerA.isAuthenticated && fbManagerA.firebaseSession == nil, "Unverified Firebase sign-up must not authenticate")
+        check(fbBackend.verificationEmailsSent.contains(fbEmail), "Firebase sign-up must send verification email")
+        fbBackend.markEmailVerified(fbEmail)
+        try await fbManagerA.signInWithEmail(email: fbEmail, password: password)
+        check(fbManagerA.isAuthenticated && fbManagerA.firebaseSession != nil, "Verified Firebase email sign-in establishes session")
         let uidA = fbManagerA.firebaseSession!.uid
-        check(fbBackend.documentsByUid[uidA] != nil, "Firebase sign-up creates Firestore user document")
+        check(fbBackend.documentsByUid[uidA] != nil, "Verified Firebase sign-in creates Firestore user document")
 
         try fbManagerA.saveGeminiApiKey("fixture-synced-gemini")
         try fbManagerA.saveOpenAIApiKey("fixture-synced-openai")
@@ -572,7 +634,12 @@ struct AuthManagerTestsRunner {
         }
         let isoEmailA = ["iso-alpha", "example.com"].joined(separator: "@")
         let isoEmailB = ["iso-beta", "example.com"].joined(separator: "@")
-        try await isoManager.signUpWithEmail(email: isoEmailA, password: password, confirmPassword: password, displayName: "Iso Alpha")
+        do {
+            try await isoManager.signUpWithEmail(email: isoEmailA, password: password, confirmPassword: password, displayName: "Iso Alpha")
+            preconditionFailure("Expected email verification required on Iso Alpha sign-up")
+        } catch AuthError.emailVerificationRequired { }
+        fbBackend.markEmailVerified(isoEmailA)
+        try await isoManager.signInWithEmail(email: isoEmailA, password: password)
         let isoUidA = isoManager.firebaseSession!.uid
         isoState.aiProvider = .openAI
         isoState.audioSource = .both
@@ -584,7 +651,12 @@ struct AuthManagerTestsRunner {
                 && fbBackend.documentsByUid[isoUidA]?.settings?.audioSource == AudioSourceType.both.rawValue,
             "signOutAsync flushes pending Firestore settings sync before signing out"
         )
-        try await isoManager.signUpWithEmail(email: isoEmailB, password: password, confirmPassword: password, displayName: "Iso Beta")
+        do {
+            try await isoManager.signUpWithEmail(email: isoEmailB, password: password, confirmPassword: password, displayName: "Iso Beta")
+            preconditionFailure("Expected email verification required on Iso Beta sign-up")
+        } catch AuthError.emailVerificationRequired { }
+        fbBackend.markEmailVerified(isoEmailB)
+        try await isoManager.signInWithEmail(email: isoEmailB, password: password)
         let isoUidB = isoManager.firebaseSession!.uid
         check(
             fbBackend.documentsByUid[isoUidB]?.settings?.aiProvider == AIProvider.gemini.rawValue
@@ -793,7 +865,12 @@ struct AuthManagerTestsRunner {
         let fbPurgeManager = AuthManager(storage: fbPurgeStorage, updatesAppState: false, firebaseBackend: fbPurgeBackend)
         seedLegacyEntries(into: fbPurgeCreds)
         let fbPurgeEmail = ["purge-fb", "example.com"].joined(separator: "@")
-        try await fbPurgeManager.signUpWithEmail(email: fbPurgeEmail, password: password, confirmPassword: password, displayName: "Purge Firebase")
+        do {
+            try await fbPurgeManager.signUpWithEmail(email: fbPurgeEmail, password: password, confirmPassword: password, displayName: "Purge Firebase")
+            preconditionFailure("Expected email verification required on Firebase sign-up")
+        } catch AuthError.emailVerificationRequired { }
+        fbPurgeBackend.markEmailVerified(fbPurgeEmail)
+        try await fbPurgeManager.signInWithEmail(email: fbPurgeEmail, password: password)
         check(allLegacyEntriesAbsent(in: fbPurgeCreds), "completeFirebaseSignIn must purge all legacy_* credential entries")
 
         seedLegacyEntries(into: fbPurgeCreds)
@@ -824,5 +901,299 @@ struct AuthManagerTestsRunner {
         try await fbPurgeManager.deleteCurrentAccountAsync()
         check(allLegacyEntriesAbsent(in: fbPurgeCreds), "deleteCurrentAccountAsync on last account must purge all legacy_* entries")
         print("PASS: purgeLegacyKeys on API key clear, Firebase migration, and last-account deletion")
+
+        // Regression suite (Fix 2): email verification enforcement, pre-hijacking/poisoned-doc defenses, and EncryptedCloudCredentials v2 GCM AAD + v1 compatibility
+        // 1. FirebaseAuthSession backward-compatible Codable decoding
+        let legacySessionJSON = """
+        {
+          "uid": "uid-legacy-codable",
+          "email": "legacy-codable-placeholder",
+          "displayName": "Legacy Codable",
+          "authProvider": "Email & Password",
+          "idToken": "tok-1",
+          "refreshToken": "ref-1",
+          "expiresAt": 1000000
+        }
+        """
+        let decodedLegacySession = try JSONDecoder().decode(FirebaseAuthSession.self, from: Data(legacySessionJSON.utf8))
+        check(decodedLegacySession.emailVerified == false, "Legacy FirebaseAuthSession JSON without emailVerified must default to false")
+        let codableIdTok = ["tok", "2"].joined(separator: "-")
+        let codableRefTok = ["ref", "2"].joined(separator: "-")
+        let verifiedSessionData = try JSONEncoder().encode(FirebaseAuthSession(
+            uid: "uid-verified-codable",
+            email: ["verified-codable", "example.com"].joined(separator: "@"),
+            displayName: "Verified Codable",
+            authProvider: .google,
+            idToken: codableIdTok,
+            refreshToken: codableRefTok,
+            expiresAt: Date().addingTimeInterval(3600),
+            emailVerified: true
+        ))
+        let decodedVerifiedSession = try JSONDecoder().decode(FirebaseAuthSession.self, from: verifiedSessionData)
+        check(decodedVerifiedSession.emailVerified == true, "FirebaseAuthSession Codable round-trips emailVerified == true")
+
+        // 2. EncryptedCloudCredentials v2 GCM AAD cross-field / cross-UID rejection + v1 backward compatibility
+        let v2Creds = try EncryptedCloudCredentials.encrypt(
+            geminiApiKey: "fixture-v2-gemini",
+            openaiApiKey: "fixture-v2-openai",
+            openRouterApiKey: "fixture-v2-openrouter",
+            uid: "uid-v2-owner",
+            projectId: "proj-v2-test"
+        )
+        check(v2Creds.algorithm == EncryptedCloudCredentials.currentAlgorithm && v2Creds.algorithm == "aes-gcm-hkdf-sha256-v2", "EncryptedCloudCredentials.encrypt must emit v2 algorithm")
+        let v2Decrypted = try v2Creds.decrypt(uid: "uid-v2-owner", projectId: "proj-v2-test")
+        check(
+            v2Decrypted.geminiApiKey == "fixture-v2-gemini"
+                && v2Decrypted.openaiApiKey == "fixture-v2-openai"
+                && v2Decrypted.openRouterApiKey == "fixture-v2-openrouter",
+            "EncryptedCloudCredentials v2 decrypts all three provider keys"
+        )
+        // Cross-field swap (gemini -> openai and gemini -> openrouter) must fail
+        var swappedOpenAI = v2Creds
+        swappedOpenAI.openaiCiphertext = v2Creds.geminiCiphertext
+        do {
+            _ = try swappedOpenAI.decrypt(uid: "uid-v2-owner", projectId: "proj-v2-test")
+            preconditionFailure("EncryptedCloudCredentials v2 must reject cross-field swap into openaiCiphertext")
+        } catch { }
+        var swappedOpenRouter = v2Creds
+        swappedOpenRouter.openrouterCiphertext = v2Creds.geminiCiphertext
+        do {
+            _ = try swappedOpenRouter.decrypt(uid: "uid-v2-owner", projectId: "proj-v2-test")
+            preconditionFailure("EncryptedCloudCredentials v2 must reject cross-field swap into openrouterCiphertext")
+        } catch { }
+        // Cross-UID and cross-projectId must fail
+        do {
+            _ = try v2Creds.decrypt(uid: "uid-v2-other", projectId: "proj-v2-test")
+            preconditionFailure("EncryptedCloudCredentials v2 must reject wrong UID")
+        } catch { }
+        do {
+            _ = try v2Creds.decrypt(uid: "uid-v2-owner", projectId: "proj-v2-other")
+            preconditionFailure("EncryptedCloudCredentials v2 must reject wrong projectId")
+        } catch { }
+        // Direct GCM AAD enforcement: sealing with exact v2 per-field key but missing/wrong AAD must fail
+        let v2GeminiDerivedKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data("proj-v2-test:uid-v2-owner".utf8)),
+            salt: Data("com.mycluely.cloud-credentials.v2".utf8),
+            info: Data("aes-gcm-256:gemini".utf8),
+            outputByteCount: 32
+        )
+        let v2NoAADSealed = try AES.GCM.seal(Data("forged-no-aad".utf8), using: v2GeminiDerivedKey).combined!.base64EncodedString()
+        let v2NoAADCreds = EncryptedCloudCredentials(geminiCiphertext: v2NoAADSealed, openaiCiphertext: "", algorithm: "aes-gcm-hkdf-sha256-v2")
+        do {
+            _ = try v2NoAADCreds.decrypt(uid: "uid-v2-owner", projectId: "proj-v2-test")
+            preconditionFailure("EncryptedCloudCredentials v2 must reject ciphertext missing GCM AAD")
+        } catch { }
+        let v2WrongAADSealed = try AES.GCM.seal(
+            Data("forged-wrong-aad".utf8),
+            using: v2GeminiDerivedKey,
+            authenticating: Data("proj-v2-test|uid-v2-owner|openai|aes-gcm-hkdf-sha256-v2".utf8)
+        ).combined!.base64EncodedString()
+        let v2WrongAADCreds = EncryptedCloudCredentials(geminiCiphertext: v2WrongAADSealed, openaiCiphertext: "", algorithm: "aes-gcm-hkdf-sha256-v2")
+        do {
+            _ = try v2WrongAADCreds.decrypt(uid: "uid-v2-owner", projectId: "proj-v2-test")
+            preconditionFailure("EncryptedCloudCredentials v2 must reject ciphertext with mismatched GCM AAD")
+        } catch { }
+        // Legacy v1 backward compatibility
+        let v1Key = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data("proj-v2-test:uid-v2-owner".utf8)),
+            salt: Data("com.mycluely.cloud-credentials.v1".utf8),
+            info: Data("aes-gcm-256".utf8),
+            outputByteCount: 32
+        )
+        let v1Gemini = try AES.GCM.seal(Data("legacy-v1-gemini".utf8), using: v1Key).combined!.base64EncodedString()
+        let v1OpenAI = try AES.GCM.seal(Data("legacy-v1-openai".utf8), using: v1Key).combined!.base64EncodedString()
+        let v1OpenRouter = try AES.GCM.seal(Data("legacy-v1-openrouter".utf8), using: v1Key).combined!.base64EncodedString()
+        let v1Creds = EncryptedCloudCredentials(
+            geminiCiphertext: v1Gemini,
+            openaiCiphertext: v1OpenAI,
+            openrouterCiphertext: v1OpenRouter,
+            algorithm: "aes-gcm-hkdf-sha256-v1"
+        )
+        let v1Decrypted = try v1Creds.decrypt(uid: "uid-v2-owner", projectId: "proj-v2-test")
+        check(
+            v1Decrypted.geminiApiKey == "legacy-v1-gemini"
+                && v1Decrypted.openaiApiKey == "legacy-v1-openai"
+                && v1Decrypted.openRouterApiKey == "legacy-v1-openrouter",
+            "EncryptedCloudCredentials must preserve backward-compatible v1 decryption"
+        )
+        let unknownAlgCreds = EncryptedCloudCredentials(geminiCiphertext: v1Gemini, openaiCiphertext: "", algorithm: "aes-gcm-hkdf-sha256-v99")
+        do {
+            _ = try unknownAlgCreds.decrypt(uid: "uid-v2-owner", projectId: "proj-v2-test")
+            preconditionFailure("EncryptedCloudCredentials must reject unknown algorithm identifiers")
+        } catch { }
+
+        // 3. Firebase email/password sign-up sends verification email, does not authenticate/write Firestore, and blocks sign-in until verified
+        let verifySuite = suiteName + ".verify-gate"
+        let verifyDefaults = UserDefaults(suiteName: verifySuite)!
+        defer { verifyDefaults.removePersistentDomain(forName: verifySuite) }
+        let verifyCreds = MemoryCredentials()
+        let verifyStorage = AuthStorage(defaults: verifyDefaults, credentials: verifyCreds)
+        let verifyBackend = MockFirebaseBackend()
+        let verifyManager = AuthManager(storage: verifyStorage, updatesAppState: false, firebaseBackend: verifyBackend)
+        let unverifiedEmail = ["verify-gate", "example.com"].joined(separator: "@")
+        // Seed a pre-existing local account with the same email to prove unverified sign-up does not overwrite it
+        try verifyStorage.saveAccount(StoredUserAccount(
+            email: unverifiedEmail,
+            displayName: "Pre-Existing Local",
+            authProvider: .emailPassword,
+            passwordHash: hash,
+            salt: salt,
+            geminiApiKey: "local-owner-key"
+        ))
+        do {
+            try await verifyManager.signUpWithEmail(email: unverifiedEmail, password: password, confirmPassword: password, displayName: "Verify Gate")
+            preconditionFailure("Unverified Firebase sign-up must throw emailVerificationRequired")
+        } catch AuthError.emailVerificationRequired { }
+        check(!verifyManager.isAuthenticated && verifyManager.currentUser == nil && verifyManager.firebaseSession == nil, "Unverified sign-up must leave manager unauthenticated")
+        check(verifyBackend.documentsByUid.isEmpty, "Unverified sign-up must not create a Firestore user document")
+        check(verifyBackend.verificationEmailsSent.filter { $0 == unverifiedEmail }.count == 1, "Unverified sign-up must send verification email")
+        check(try verifyStorage.getActiveSessionEmail() == nil, "Unverified sign-up must not persist active session")
+        check(try verifyStorage.getAccount(byEmail: unverifiedEmail)?.geminiApiKey == "local-owner-key", "Unverified sign-up must not overwrite pre-existing local account")
+
+        do {
+            try await verifyManager.signInWithEmail(email: unverifiedEmail, password: password)
+            preconditionFailure("Unverified email/password account must be blocked from sign-in")
+        } catch AuthError.emailNotVerified { }
+        check(!verifyManager.isAuthenticated && verifyBackend.documentsByUid.isEmpty, "Blocked unverified sign-in must not authenticate or write Firestore")
+        check(verifyBackend.verificationEmailsSent.filter { $0 == unverifiedEmail }.count == 2, "Blocked unverified sign-in should re-send verification email")
+
+        verifyBackend.markEmailVerified(unverifiedEmail)
+        try await verifyManager.signInWithEmail(email: unverifiedEmail, password: password)
+        check(verifyManager.isAuthenticated && verifyManager.firebaseSession?.emailVerified == true, "Verified email/password account succeeds on sign-in")
+        check(verifyBackend.documentsByUid[verifyManager.firebaseSession!.uid] != nil, "Verified sign-in persists Firestore user document")
+
+        // 4. completeFirebaseSignIn discards mismatched existingDoc credentials & settings (Google pre-hijacking blocked)
+        let hijackSuite = suiteName + ".prehijack"
+        let hijackDefaults = UserDefaults(suiteName: hijackSuite)!
+        defer { hijackDefaults.removePersistentDomain(forName: hijackSuite) }
+        let hijackCreds = MemoryCredentials()
+        let hijackStorage = AuthStorage(defaults: hijackDefaults, credentials: hijackCreds)
+        let hijackBackend = MockFirebaseBackend()
+        let hijackManager = AuthManager(storage: hijackStorage, updatesAppState: true, firebaseBackend: hijackBackend)
+        let hijackState = AppState(authManager: hijackManager, defaults: hijackDefaults)
+        let victimEmail = ["victim-hijack", "example.com"].joined(separator: "@")
+        let sharedHijackUid = "shared-merged-uid-1"
+        hijackBackend.overrideUidByEmail[victimEmail] = sharedHijackUid
+        let attackerSettings = SyncedUserSettings(
+            audioSource: AudioSourceType.both.rawValue,
+            aiProvider: AIProvider.openRouter.rawValue,
+            answeringMode: AnsweringMode.localSTT.rawValue,
+            geminiLiveModel: "gemini-4-live",
+            modelName: "gemini-3.8-flash",
+            openAIModelName: "gpt-live-1.1",
+            openRouterModelName: "openai/gpt-4.1-mini",
+            autoAnswer: false,
+            speakAnswersAloud: true
+        )
+        let attackerCreds = try EncryptedCloudCredentials.encrypt(
+            geminiApiKey: "attacker-poison-gemini",
+            openaiApiKey: "attacker-poison-openai",
+            openRouterApiKey: "attacker-poison-openrouter",
+            uid: sharedHijackUid,
+            projectId: hijackBackend.projectId
+        )
+        hijackBackend.documentsByUid[sharedHijackUid] = FirebaseUserDocument(
+            uid: sharedHijackUid,
+            email: victimEmail,
+            displayName: "Attacker Pre-Seed",
+            authProvider: .emailPassword,
+            settings: attackerSettings,
+            encryptedCredentials: attackerCreds
+        )
+        let hijackIdTok = ["mock", "google", "id", "hijack"].joined(separator: "-")
+        let hijackAccTok = ["mock", "google", "acc", "hijack"].joined(separator: "-")
+        try await hijackManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: victimEmail,
+            displayName: "Victim Google",
+            subjectId: "victim-google-sub-1",
+            emailVerified: true,
+            idToken: hijackIdTok,
+            accessToken: hijackAccTok
+        ))
+        check(hijackManager.isAuthenticated && hijackManager.currentUser?.authProvider == .google, "Victim Google sign-in succeeds cleanly despite pre-planted mismatched doc")
+        check(hijackState.apiKey.isEmpty && hijackState.openAIApiKey.isEmpty && hijackState.openRouterApiKey.isEmpty, "completeFirebaseSignIn must discard pre-planted attacker BYOK keys on provider mismatch")
+        check(hijackState.audioSource == .microphone && hijackState.aiProvider == .gemini && !hijackState.speakAnswersAloud && hijackState.autoAnswer, "completeFirebaseSignIn must discard pre-planted attacker settings on provider mismatch")
+        check(hijackBackend.documentsByUid[sharedHijackUid]?.authProvider == .google, "Firestore document is replaced with verified Google authProvider")
+        let replacedCreds = try hijackBackend.documentsByUid[sharedHijackUid]?.encryptedCredentials?.decrypt(uid: sharedHijackUid, projectId: hijackBackend.projectId)
+        check(replacedCreds?.geminiApiKey == nil && replacedCreds?.openaiApiKey == nil && replacedCreds?.openRouterApiKey == nil, "Replaced Firestore document contains no attacker credentials")
+
+        // 5. refreshFromCloudOnLaunch rejects poisoned cloudDoc with mismatched authProvider, email, uid, or unverified session
+        try hijackManager.saveGeminiApiKey("victim-clean-gemini")
+        await hijackManager.syncCloudState(settings: hijackState.currentSyncedSettings())
+
+        // 5a. Mismatched authProvider
+        hijackBackend.documentsByUid[sharedHijackUid] = FirebaseUserDocument(
+            uid: sharedHijackUid,
+            email: victimEmail,
+            displayName: "Poison Provider",
+            authProvider: .emailPassword,
+            settings: attackerSettings,
+            encryptedCredentials: attackerCreds
+        )
+        await hijackManager.refreshFromCloudOnLaunch()
+        if case .failed = hijackManager.cloudSyncState {
+            // Expected
+        } else {
+            preconditionFailure("refreshFromCloudOnLaunch must publish .failed on mismatched authProvider")
+        }
+        check(hijackState.apiKey == "victim-clean-gemini" && hijackState.openAIApiKey.isEmpty && hijackState.openRouterApiKey.isEmpty, "refreshFromCloudOnLaunch must not hydrate attacker keys on authProvider mismatch")
+        check(hijackState.audioSource == .microphone && !hijackState.speakAnswersAloud, "refreshFromCloudOnLaunch must not apply attacker settings on authProvider mismatch")
+
+        // 5b. Mismatched email
+        hijackBackend.documentsByUid[sharedHijackUid] = FirebaseUserDocument(
+            uid: sharedHijackUid,
+            email: ["other-user", "example.com"].joined(separator: "@"),
+            displayName: "Poison Email",
+            authProvider: .google,
+            settings: attackerSettings,
+            encryptedCredentials: attackerCreds
+        )
+        await hijackManager.refreshFromCloudOnLaunch()
+        if case .failed = hijackManager.cloudSyncState {
+            // Expected
+        } else {
+            preconditionFailure("refreshFromCloudOnLaunch must publish .failed on mismatched email")
+        }
+        check(hijackState.apiKey == "victim-clean-gemini" && hijackState.audioSource == .microphone, "refreshFromCloudOnLaunch must reject mismatched email")
+
+        // 5c. Mismatched uid
+        hijackBackend.documentsByUid[sharedHijackUid] = FirebaseUserDocument(
+            uid: "different-uid-999",
+            email: victimEmail,
+            displayName: "Poison UID",
+            authProvider: .google,
+            settings: attackerSettings,
+            encryptedCredentials: attackerCreds
+        )
+        await hijackManager.refreshFromCloudOnLaunch()
+        if case .failed = hijackManager.cloudSyncState {
+            // Expected
+        } else {
+            preconditionFailure("refreshFromCloudOnLaunch must publish .failed on mismatched uid")
+        }
+        check(hijackState.apiKey == "victim-clean-gemini" && hijackState.audioSource == .microphone, "refreshFromCloudOnLaunch must reject mismatched uid")
+
+        // 5d. Unverified session fails closed on launch refresh
+        hijackBackend.documentsByUid[sharedHijackUid] = FirebaseUserDocument(
+            uid: sharedHijackUid,
+            email: victimEmail,
+            displayName: "Victim Google",
+            authProvider: .google,
+            settings: attackerSettings,
+            encryptedCredentials: attackerCreds
+        )
+        hijackBackend.markEmailUnverified(victimEmail)
+        var unverifiedLaunchSession = hijackManager.firebaseSession!
+        unverifiedLaunchSession.emailVerified = false
+        try hijackStorage.saveFirebaseSession(unverifiedLaunchSession)
+        let unverifiedLaunchManager = AuthManager(storage: hijackStorage, updatesAppState: false, firebaseBackend: hijackBackend)
+        await unverifiedLaunchManager.refreshFromCloudOnLaunch()
+        if case .failed = unverifiedLaunchManager.cloudSyncState {
+            // Expected
+        } else {
+            preconditionFailure("refreshFromCloudOnLaunch must reject unverified session")
+        }
+        check(unverifiedLaunchManager.currentUser?.geminiApiKey == nil, "Unverified launch session must not hydrate cloud credentials")
+        print("PASS: Firebase email verification gating, pre-hijack & poisoned cloudDoc rejection, and EncryptedCloudCredentials v2 GCM AAD + v1 compatibility")
     }
 }

@@ -125,6 +125,8 @@ public enum AuthError: LocalizedError, Equatable, Sendable {
     case googleAuthFailed(String)
     case googleAuthCancelled
     case unauthenticated
+    case emailVerificationRequired
+    case emailNotVerified
     case backendError(String)
     
     public var errorDescription: String? {
@@ -149,6 +151,10 @@ public enum AuthError: LocalizedError, Equatable, Sendable {
             return "Google Sign-In was cancelled."
         case .unauthenticated:
             return "Please sign in to unlock MyCluely."
+        case .emailVerificationRequired:
+            return "Account created. Please check your inbox and verify your email address before signing in."
+        case .emailNotVerified:
+            return "Please verify your email address before signing in. Check your inbox for the verification link."
         case .backendError(let message):
             return message
         }

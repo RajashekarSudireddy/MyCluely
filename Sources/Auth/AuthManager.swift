@@ -153,6 +153,11 @@ public final class AuthManager: ObservableObject {
                     password: password,
                     displayName: effectiveName
                 )
+                guard session.emailVerified else {
+                    let error = AuthError.emailVerificationRequired
+                    self.errorMessage = error.localizedDescription
+                    throw error
+                }
                 try await completeFirebaseSignIn(
                     session: session,
                     backend: backend,
@@ -416,8 +421,23 @@ public final class AuthManager: ObservableObject {
         localAccountOverride: StoredUserAccount?,
         googleSubjectId: String?
     ) async throws {
+        guard session.emailVerified else {
+            throw AuthError.emailNotVerified
+        }
         let now = Date()
-        let existingDoc = try await backend.fetchUserDocument(uid: session.uid, idToken: session.idToken)
+        let rawExistingDoc = try await backend.fetchUserDocument(uid: session.uid, idToken: session.idToken)
+        let normalizedSessionEmail = session.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let existingDoc: FirebaseUserDocument? = {
+            guard let doc = rawExistingDoc else { return nil }
+            let normalizedDocEmail = doc.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard doc.uid == session.uid,
+                  doc.authProvider == session.authProvider,
+                  normalizedDocEmail == normalizedSessionEmail else {
+                return nil
+            }
+            return doc
+        }()
+        let existingDocMismatched = (rawExistingDoc != nil && existingDoc == nil)
 
         var resolvedGemini = localAccountOverride?.geminiApiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         var resolvedOpenAI = localAccountOverride?.openaiApiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -504,6 +524,9 @@ public final class AuthManager: ObservableObject {
             updatedAt: now,
             lastLoginAt: now
         )
+        if existingDocMismatched {
+            try? await backend.deleteUserDocument(uid: session.uid, idToken: session.idToken)
+        }
         try await backend.upsertUserDocument(document, idToken: session.idToken)
 
         try storage.saveFirebaseSession(session)
@@ -548,11 +571,25 @@ public final class AuthManager: ObservableObject {
         do {
             let activeSession = try await validFirebaseSession(currentSession, using: backend)
             guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+            guard activeSession.emailVerified else {
+                self.cloudSyncState = .failed(AuthError.emailNotVerified.localizedDescription)
+                return
+            }
 
             let cloudDoc = try await backend.fetchUserDocument(uid: activeSession.uid, idToken: activeSession.idToken)
             guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
 
             if let cloudDoc {
+                let normalizedDocEmail = cloudDoc.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let normalizedCurrentEmail = currentEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard let activeUser = self.currentUser,
+                      cloudDoc.uid == activeSession.uid,
+                      cloudDoc.uid == activeUser.id,
+                      normalizedDocEmail == normalizedCurrentEmail,
+                      cloudDoc.authProvider == activeUser.authProvider else {
+                    self.cloudSyncState = .failed("Cloud profile identity mismatch; refused remote hydration.")
+                    return
+                }
                 self.lastKnownCreatedAt = cloudDoc.createdAt
                 if let settings = cloudDoc.settings {
                     self.lastKnownSettings = settings
@@ -654,6 +691,10 @@ public final class AuthManager: ObservableObject {
         do {
             let activeSession = try await validFirebaseSession(currentSession, using: backend)
             guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+            guard activeSession.emailVerified else {
+                self.cloudSyncState = .failed(AuthError.emailNotVerified.localizedDescription)
+                return
+            }
 
             let now = Date()
             let createdAt = lastKnownCreatedAt ?? user.createdAt
@@ -698,7 +739,7 @@ public final class AuthManager: ObservableObject {
         _ session: FirebaseAuthSession,
         using backend: any FirebaseBackendClient
     ) async throws -> FirebaseAuthSession {
-        guard session.isExpired else { return session }
+        guard session.isExpired || !session.emailVerified else { return session }
         let refreshed = try await backend.refreshSession(refreshToken: session.refreshToken)
         try? storage.saveFirebaseSession(refreshed)
         self.firebaseSession = refreshed
