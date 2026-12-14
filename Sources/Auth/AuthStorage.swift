@@ -12,6 +12,11 @@ public final class AuthStorage: @unchecked Sendable {
     private let activeSessionKey = "mycluely_active_session_email_v1"
     private let firebaseSessionKey = "firebase_auth_session_v1"
     private let googleClientIdKey = "mycluely_google_oauth_client_id"
+    private static let legacyApiKeyNames = [
+        "mycluely_gemini_api_key",
+        "audiohud_gemini_api_key",
+        "mycluely_openai_api_key"
+    ]
     private var migrated = false
 
     public init(defaults: UserDefaults = .standard, credentials: any CredentialStore = KeychainCredentialStore()) {
@@ -74,7 +79,7 @@ public final class AuthStorage: @unchecked Sendable {
         }
         // Preserve unassigned legacy keys securely for owner recovery.
         // Never use these as a cross-account fallback.
-        for key in ["mycluely_gemini_api_key", "audiohud_gemini_api_key", "mycluely_openai_api_key"] {
+        for key in Self.legacyApiKeyNames {
             if let legacy = defaults.string(forKey: key) {
                 try writeVerified("legacy_" + key, data: Data(legacy.utf8))
                 defaults.removeObject(forKey: key)
@@ -148,6 +153,25 @@ public final class AuthStorage: @unchecked Sendable {
             var accounts = try loadAccountsInternal()
             accounts.removeValue(forKey: email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             try writeVerified(secureAccountsKey, data: JSONEncoder().encode(accounts))
+        }
+    }
+
+    public func purgeLegacyKeys() throws {
+        try queue.sync {
+            var firstError: Error?
+            for key in Self.legacyApiKeyNames {
+                defaults.removeObject(forKey: key)
+                do {
+                    try credentials.remove("legacy_" + key)
+                } catch {
+                    if firstError == nil {
+                        firstError = error
+                    }
+                }
+            }
+            if let firstError {
+                throw firstError
+            }
         }
     }
 

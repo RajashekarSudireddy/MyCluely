@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 final class MemoryCredentials: CredentialStore, @unchecked Sendable {
     var values: [String: Data] = [:]
@@ -607,5 +608,221 @@ struct AuthManagerTestsRunner {
         check(!fbManagerB2.isAuthenticated && fbManagerB2.firebaseSession == nil, "deleteCurrentAccountAsync signs out user")
         check(fbBackend.documentsByUid[googleUid] == nil && fbBackend.deletedUids.contains(googleUid), "deleteCurrentAccountAsync deletes Firestore document and Firebase Auth account")
         print("PASS: FirebaseConfig, AES-GCM credential encryption, Firebase Auth, Firestore sync, token refresh, and cloud deletion")
+
+        // Regression suite: KeychainCredentialStore random 256-bit CSPRNG master key, 0600/0700 permissions, GCM AAD, and legacy v1 migration
+        let vaultSuiteName = suiteName + ".vault"
+        let vaultDefaults = UserDefaults(suiteName: vaultSuiteName)!
+        defer { vaultDefaults.removePersistentDomain(forName: vaultSuiteName) }
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mycluely-vault-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let vaultService = "com.mycluely.MyCluely"
+        let keyDirA = tempRoot.appendingPathComponent("StoreA", isDirectory: true)
+        let keyFileA = keyDirA.appendingPathComponent("vault_master.key", isDirectory: false)
+        let keyDirB = tempRoot.appendingPathComponent("StoreB", isDirectory: true)
+        let keyFileB = keyDirB.appendingPathComponent("vault_master.key", isDirectory: false)
+
+        let storeA = KeychainCredentialStore(defaults: vaultDefaults, service: vaultService, keyFileURL: keyFileA)
+        let alphaPayload = Data("fixture-alpha-session-data".utf8)
+        try storeA.write("entry_alpha", data: alphaPayload)
+        check(try storeA.read("entry_alpha") == alphaPayload, "KeychainCredentialStore round-trips written data")
+
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: keyDirA.path)
+        let dirPerms = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        check((dirPerms & 0o777) == 0o700, "Master key directory must have 0700 permissions")
+
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: keyFileA.path)
+        let filePerms = (fileAttrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        let fileSize = (fileAttrs[.size] as? NSNumber)?.intValue ?? -1
+        check((filePerms & 0o777) == 0o600, "Master key file must have 0600 permissions")
+        check(fileSize == 32, "Master key file must contain exactly 32 random bytes")
+        let backupExcludedByURL = (try? keyFileA.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) == true
+        let backupExcludedByXattr = getxattr(keyFileA.path, "com.apple.metadata:com_apple_backup_excludeItem", nil, 0, 0, XATTR_NOFOLLOW) > 0
+        check(backupExcludedByURL || backupExcludedByXattr, "Master key file must be excluded from backups")
+
+        // Reloading a new store pointing to the same key file reads persisted entries seamlessly
+        let storeAReloaded = KeychainCredentialStore(defaults: vaultDefaults, service: vaultService, keyFileURL: keyFileA)
+        check(try storeAReloaded.read("entry_alpha") == alphaPayload, "Reloaded store decrypts using persisted master key file")
+
+        // Public constants cannot decrypt ciphertext sealed under random master key
+        guard let rawAlphaCiphertext = vaultDefaults.data(forKey: "com.mycluely.local_session.entry_alpha") else {
+            preconditionFailure("Expected ciphertext in UserDefaults")
+        }
+        check(String(data: rawAlphaCiphertext, encoding: .utf8)?.contains("fixture-alpha-session-data") != true, "Ciphertext must not expose plaintext")
+        let sealedAlpha = try AES.GCM.SealedBox(combined: rawAlphaCiphertext)
+        let publicV1Key = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data(vaultService.utf8)),
+            salt: Data("com.mycluely.local-session-store.v1".utf8),
+            info: Data("entry_alpha".utf8),
+            outputByteCount: 32
+        )
+        let publicV2Key = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data(vaultService.utf8)),
+            salt: Data("com.mycluely.local-session-store.v2".utf8),
+            info: Data((vaultService + ":entry_alpha").utf8),
+            outputByteCount: 32
+        )
+        let alphaAAD = Data((vaultService + ":entry_alpha").utf8)
+        check((try? AES.GCM.open(sealedAlpha, using: publicV1Key)) == nil, "Public v1 HKDF key must not decrypt new ciphertext")
+        check((try? AES.GCM.open(sealedAlpha, using: publicV1Key, authenticating: alphaAAD)) == nil, "Public v1 HKDF key with AAD must not decrypt new ciphertext")
+        check((try? AES.GCM.open(sealedAlpha, using: publicV2Key, authenticating: alphaAAD)) == nil, "Public bundle-ID v2 key must not decrypt new ciphertext")
+
+        // Two independent stores (separate key files or in-memory keys) cannot decrypt each other
+        let storeB = KeychainCredentialStore(defaults: vaultDefaults, service: vaultService, keyFileURL: keyFileB)
+        try storeB.write("entry_store_b", data: Data("fixture-store-b".utf8))
+        check(try storeB.read("entry_alpha") == nil, "Independent file-backed store must not decrypt another store's entries")
+        check(try Data(contentsOf: keyFileA) != Data(contentsOf: keyFileB), "Independent stores must generate distinct random master keys")
+        let inMemoryStore = KeychainCredentialStore(defaults: vaultDefaults, service: vaultService, masterKey: SymmetricKey(size: .bits256))
+        check(try inMemoryStore.read("entry_alpha") == nil, "Independent in-memory store must not decrypt file-backed entries")
+
+        // Cross-key ciphertext swap and missing/mismatched GCM AAD must be rejected
+        vaultDefaults.set(rawAlphaCiphertext, forKey: "com.mycluely.local_session.entry_swapped")
+        check(try storeA.read("entry_swapped") == nil, "Cross-key ciphertext swap must be rejected")
+
+        let knownMasterKey = SymmetricKey(size: .bits256)
+        let aadTestStore = KeychainCredentialStore(defaults: vaultDefaults, service: vaultService, masterKey: knownMasterKey)
+        let derivedForAADKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: knownMasterKey,
+            salt: Data("com.mycluely.local-session-store.v2".utf8),
+            info: Data((vaultService + ":entry_aad_check").utf8),
+            outputByteCount: 32
+        )
+        let sealedWithoutAAD = try AES.GCM.seal(Data("forged-no-aad".utf8), using: derivedForAADKey)
+        vaultDefaults.set(sealedWithoutAAD.combined!, forKey: "com.mycluely.local_session.entry_aad_check")
+        check(try aadTestStore.read("entry_aad_check") == nil, "Ciphertext missing GCM AAD must be rejected")
+        let sealedWithWrongAAD = try AES.GCM.seal(
+            Data("forged-wrong-aad".utf8),
+            using: derivedForAADKey,
+            authenticating: Data((vaultService + ":other_entry").utf8)
+        )
+        vaultDefaults.set(sealedWithWrongAAD.combined!, forKey: "com.mycluely.local_session.entry_aad_check")
+        check(try aadTestStore.read("entry_aad_check") == nil, "Ciphertext with mismatched GCM AAD must be rejected")
+        try aadTestStore.write("entry_aad_check", data: Data("valid-with-aad".utf8))
+        check(try aadTestStore.read("entry_aad_check") == Data("valid-with-aad".utf8), "Ciphertext with matching GCM AAD decrypts cleanly")
+
+        // Overly broad pre-existing permissions are tightened to 0700 / 0600, and symlinks are rejected
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o755)], ofItemAtPath: keyDirA.path)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o644)], ofItemAtPath: keyFileA.path)
+        let tightenedStore = KeychainCredentialStore(defaults: vaultDefaults, service: vaultService, keyFileURL: keyFileA)
+        check(try tightenedStore.read("entry_alpha") == alphaPayload, "Store still decrypts after tightening broad permissions")
+        let tightenedDirPerms = ((try FileManager.default.attributesOfItem(atPath: keyDirA.path)[.posixPermissions]) as? NSNumber)?.intValue ?? -1
+        let tightenedFilePerms = ((try FileManager.default.attributesOfItem(atPath: keyFileA.path)[.posixPermissions]) as? NSNumber)?.intValue ?? -1
+        check((tightenedDirPerms & 0o777) == 0o700, "Pre-existing broad directory permissions must be tightened to 0700")
+        check((tightenedFilePerms & 0o777) == 0o600, "Pre-existing broad key file permissions must be tightened to 0600")
+
+        let symlinkDir = tempRoot.appendingPathComponent("SymlinkStore", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkDir, withIntermediateDirectories: true)
+        let symlinkKeyFile = symlinkDir.appendingPathComponent("vault_master.key", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkKeyFile, withDestinationURL: keyFileA)
+        let symlinkStore = KeychainCredentialStore(defaults: vaultDefaults, service: vaultService, keyFileURL: symlinkKeyFile)
+        do {
+            try symlinkStore.write("entry_symlink", data: Data("blocked".utf8))
+            preconditionFailure("Symlinked master key file must be rejected")
+        } catch CredentialStorageError.unavailable { }
+
+        // Seamless legacy v1 public-input ciphertext migration on read
+        let legacyEntryKeyName = "legacy_upgrade_entry"
+        let legacyEntryPlaintext = Data("migrated-v1-payload".utf8)
+        let legacyDerivedKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data(vaultService.utf8)),
+            salt: Data("com.mycluely.local-session-store.v1".utf8),
+            info: Data(legacyEntryKeyName.utf8),
+            outputByteCount: 32
+        )
+        let legacySealedCombined = try AES.GCM.seal(legacyEntryPlaintext, using: legacyDerivedKey).combined!
+        vaultDefaults.set(legacySealedCombined, forKey: "com.mycluely.local_session." + legacyEntryKeyName)
+        check(try storeA.read(legacyEntryKeyName) == legacyEntryPlaintext, "Legacy v1 ciphertext must decrypt seamlessly on read")
+        guard let reSealedCombined = vaultDefaults.data(forKey: "com.mycluely.local_session." + legacyEntryKeyName) else {
+            preconditionFailure("Expected re-sealed ciphertext after legacy read")
+        }
+        check(reSealedCombined != legacySealedCombined, "Legacy v1 ciphertext must be re-sealed after read")
+        check((try? AES.GCM.open(AES.GCM.SealedBox(combined: reSealedCombined), using: legacyDerivedKey)) == nil, "Legacy public key must no longer decrypt migrated ciphertext")
+        check(try storeAReloaded.read(legacyEntryKeyName) == legacyEntryPlaintext, "Reloaded store decrypts migrated ciphertext under master key + AAD")
+        vaultDefaults.set(reSealedCombined, forKey: "com.mycluely.local_session.legacy_upgrade_swapped")
+        check(try storeA.read("legacy_upgrade_swapped") == nil, "Migrated ciphertext must reject cross-key swaps")
+        print("PASS: random master key isolation, 0600/0700 permissions, GCM AAD binding, symlink rejection, and legacy v1 migration")
+
+        // Regression suite: purgeLegacyKeys() on key clear, Firebase migration, and last-account deletion
+        let legacyKeyNames = [
+            "legacy_mycluely_gemini_api_key",
+            "legacy_audiohud_gemini_api_key",
+            "legacy_mycluely_openai_api_key"
+        ]
+        func seedLegacyEntries(into creds: MemoryCredentials) {
+            for key in legacyKeyNames {
+                creds.values[key] = Data(("fixture-" + key).utf8)
+            }
+        }
+        func allLegacyEntriesAbsent(in creds: MemoryCredentials) -> Bool {
+            legacyKeyNames.allSatisfy { creds.values[$0] == nil }
+        }
+        func allLegacyEntriesPresent(in creds: MemoryCredentials) -> Bool {
+            legacyKeyNames.allSatisfy { creds.values[$0] != nil }
+        }
+
+        // 1. Explicit key clear purges all legacy_* entries
+        let clearSuite = suiteName + ".purge-clear"
+        let clearDefaults = UserDefaults(suiteName: clearSuite)!
+        defer { clearDefaults.removePersistentDomain(forName: clearSuite) }
+        clearDefaults.set("legacy-gem-1", forKey: "mycluely_gemini_api_key")
+        clearDefaults.set("legacy-hud-1", forKey: "audiohud_gemini_api_key")
+        clearDefaults.set("legacy-oai-1", forKey: "mycluely_openai_api_key")
+        let clearCreds = MemoryCredentials()
+        let clearStorage = AuthStorage(defaults: clearDefaults, credentials: clearCreds)
+        let clearManager = AuthManager(storage: clearStorage, updatesAppState: false)
+        let clearEmail = ["purge-clear", "example.com"].joined(separator: "@")
+        try await clearManager.signUpWithEmail(email: clearEmail, password: password, confirmPassword: password, displayName: "Purge Clear")
+        check(allLegacyEntriesPresent(in: clearCreds), "Migration initially moves legacy global keys to legacy_*")
+        try clearManager.saveGeminiApiKey("fixture-active-gemini")
+        check(allLegacyEntriesPresent(in: clearCreds), "Saving a non-empty key does not prematurely drop legacy recovery entries")
+        try clearManager.saveGeminiApiKey("")
+        check(allLegacyEntriesAbsent(in: clearCreds), "Clearing an API key must purge all legacy_* credential entries")
+        seedLegacyEntries(into: clearCreds)
+        try clearManager.saveOpenRouterApiKey("   ")
+        check(allLegacyEntriesAbsent(in: clearCreds), "Clearing any provider API key with whitespace must purge all legacy_* credential entries")
+
+        // 2. Firebase migration in completeFirebaseSignIn and Firebase-mode AuthManager.init purge legacy_* entries
+        let fbPurgeSuite = suiteName + ".purge-firebase"
+        let fbPurgeDefaults = UserDefaults(suiteName: fbPurgeSuite)!
+        defer { fbPurgeDefaults.removePersistentDomain(forName: fbPurgeSuite) }
+        let fbPurgeCreds = MemoryCredentials()
+        let fbPurgeStorage = AuthStorage(defaults: fbPurgeDefaults, credentials: fbPurgeCreds)
+        let fbPurgeBackend = MockFirebaseBackend()
+        let fbPurgeManager = AuthManager(storage: fbPurgeStorage, updatesAppState: false, firebaseBackend: fbPurgeBackend)
+        seedLegacyEntries(into: fbPurgeCreds)
+        let fbPurgeEmail = ["purge-fb", "example.com"].joined(separator: "@")
+        try await fbPurgeManager.signUpWithEmail(email: fbPurgeEmail, password: password, confirmPassword: password, displayName: "Purge Firebase")
+        check(allLegacyEntriesAbsent(in: fbPurgeCreds), "completeFirebaseSignIn must purge all legacy_* credential entries")
+
+        seedLegacyEntries(into: fbPurgeCreds)
+        _ = AuthManager(storage: fbPurgeStorage, updatesAppState: false, firebaseBackend: fbPurgeBackend)
+        check(allLegacyEntriesAbsent(in: fbPurgeCreds), "Firebase-mode AuthManager.init must purge lingering legacy_* entries")
+
+        // 3. Last-account deletion purges legacy_* in both deleteCurrentAccount() and deleteCurrentAccountAsync()
+        let delSuite = suiteName + ".purge-delete"
+        let delDefaults = UserDefaults(suiteName: delSuite)!
+        defer { delDefaults.removePersistentDomain(forName: delSuite) }
+        let delCreds = MemoryCredentials()
+        let delStorage = AuthStorage(defaults: delDefaults, credentials: delCreds)
+        let delManager = AuthManager(storage: delStorage, updatesAppState: false)
+        let delEmail1 = ["purge-del-1", "example.com"].joined(separator: "@")
+        let delEmail2 = ["purge-del-2", "example.com"].joined(separator: "@")
+        try await delManager.signUpWithEmail(email: delEmail1, password: password, confirmPassword: password, displayName: "Del One")
+        delManager.signOut()
+        try await delManager.signUpWithEmail(email: delEmail2, password: password, confirmPassword: password, displayName: "Del Two")
+        seedLegacyEntries(into: delCreds)
+        try delManager.deleteCurrentAccount()
+        check(allLegacyEntriesPresent(in: delCreds), "Deleting a non-last local account must preserve legacy_* until last account is removed")
+        try await delManager.signInWithEmail(email: delEmail1, password: password)
+        try delManager.deleteCurrentAccount()
+        check(allLegacyEntriesAbsent(in: delCreds), "Deleting the last remaining local account must purge all legacy_* entries")
+
+        // Also verify deleteCurrentAccountAsync() purges legacy_* when deleting the last account
+        seedLegacyEntries(into: fbPurgeCreds)
+        try await fbPurgeManager.deleteCurrentAccountAsync()
+        check(allLegacyEntriesAbsent(in: fbPurgeCreds), "deleteCurrentAccountAsync on last account must purge all legacy_* entries")
+        print("PASS: purgeLegacyKeys on API key clear, Firebase migration, and last-account deletion")
     }
 }

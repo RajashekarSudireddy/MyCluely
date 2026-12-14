@@ -70,6 +70,7 @@ public final class AuthManager: ObservableObject {
                         account.salt = nil
                         try? storage.saveAccount(account)
                     }
+                    try? storage.purgeLegacyKeys()
                 }
                 self.currentUser = account.toProfile()
                 self.isAuthenticated = true
@@ -507,6 +508,7 @@ public final class AuthManager: ObservableObject {
 
         try storage.saveFirebaseSession(session)
         try storage.saveAccount(localStorageAccount)
+        try? storage.purgeLegacyKeys()
         try storage.saveActiveSession(email: session.email)
 
         self.lastKnownCreatedAt = createdAt
@@ -736,6 +738,10 @@ public final class AuthManager: ObservableObject {
             }
         }
 
+        if trimmed.isEmpty {
+            try? storage.purgeLegacyKeys()
+        }
+
         switch provider {
         case .gemini: currentUser?.geminiApiKey = normalized
         case .openAI: currentUser?.openaiApiKey = normalized
@@ -805,6 +811,9 @@ public final class AuthManager: ObservableObject {
             self.errorMessage = CredentialStorageError.unavailable.localizedDescription
             throw error
         }
+        if (try? storage.loadAccounts().isEmpty) == true {
+            try? storage.purgeLegacyKeys()
+        }
         if updatesAppState {
             targetAppState.clearScopedPreferences(forEmail: email)
         }
@@ -830,6 +839,9 @@ public final class AuthManager: ObservableObject {
         } catch {
             self.errorMessage = CredentialStorageError.unavailable.localizedDescription
             throw error
+        }
+        if (try? storage.loadAccounts().isEmpty) == true {
+            try? storage.purgeLegacyKeys()
         }
         if updatesAppState {
             targetAppState.clearScopedPreferences(forEmail: email)

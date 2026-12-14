@@ -30,6 +30,18 @@ private struct AuthStatusInspector {
         ]
         let sessionPresent = sessionKeys.filter { defaults.object(forKey: $0) != nil }.count
         print("Encrypted local session records present: \(sessionPresent)")
+
+        let migratedLegacyPrefix = "com.mycluely.local_session.legacy_"
+        let knownMigratedLegacyKeys: Set<String> = [
+            "com.mycluely.local_session.legacy_mycluely_gemini_api_key",
+            "com.mycluely.local_session.legacy_audiohud_gemini_api_key",
+            "com.mycluely.local_session.legacy_mycluely_openai_api_key"
+        ]
+        let domainKeys = Set(defaults.persistentDomain(forName: "com.mycluely.MyCluely")?.keys.map { $0 } ?? [])
+        let migratedLegacyRemaining = domainKeys
+            .filter { $0.hasPrefix(migratedLegacyPrefix) }
+            .union(knownMigratedLegacyKeys.filter { defaults.object(forKey: $0) != nil })
+        print("Encrypted migrated legacy keys present (com.mycluely.local_session.legacy_*): \(migratedLegacyRemaining.count)")
     }
 }
 SWIFT
