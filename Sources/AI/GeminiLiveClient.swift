@@ -8,6 +8,16 @@ public final class GeminiLiveClient: @unchecked Sendable {
     public static let defaultModel = "gemini-4-live"
     public static let fallbackModel = "gemini-3.8-live"
     static let maxReconnectAttempts = 3
+    static let maxGoAwayReconnects = 3
+    static let goAwayWindowResetSeconds: TimeInterval = 60.0
+    static let maxPlaybackChunkBytes = 96_000
+    static let maxPlaybackBase64Bytes = ((maxPlaybackChunkBytes + 2) / 3) * 4
+    static let maxPendingPlaybackBuffers = 64
+
+    enum GoAwayAction: Equatable {
+        case reconnect(attempt: Int, backoffSeconds: Double)
+        case stopReconnectExhausted(String)
+    }
 
     enum FailureAction: Equatable {
         case retryWithoutThinkingConfig
@@ -20,24 +30,46 @@ public final class GeminiLiveClient: @unchecked Sendable {
     }
 
     struct TurnState {
+        static let maxInputTranscriptCharacters = 800
+        static let maxSpokenQuestionCharacters = 1_000
+        static let maxAnswerCharacters = 32_000
+
         private(set) var currentInputTranscriptAccumulator: String = ""
         private(set) var currentSpokenQuestion: String = ""
         private(set) var currentAnswerAccumulator: String = ""
         private(set) var currentQAId: UUID? = nil
+        private var answerCharacterCount: Int = 0
+
+        static func rollingTail(_ text: String, maxCharacters: Int) -> String {
+            guard maxCharacters > 0, text.count > maxCharacters else { return text }
+            let startIdx = text.index(text.endIndex, offsetBy: -maxCharacters)
+            return String(text[startIdx...])
+        }
+
+        static func boundedPrefix(_ text: String, maxCharacters: Int) -> String {
+            guard maxCharacters > 0,
+                  let cutoff = text.index(text.startIndex, offsetBy: maxCharacters, limitedBy: text.endIndex),
+                  cutoff < text.endIndex else {
+                return text
+            }
+            return String(text[..<cutoff])
+        }
 
         static func appendTranscriptFragment(_ fragment: String, to accumulator: inout String) -> String {
             guard !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return accumulator.trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            let boundedFragment = rollingTail(fragment, maxCharacters: maxInputTranscriptCharacters)
             if accumulator.isEmpty {
-                accumulator = fragment
-            } else if accumulator.last?.isWhitespace == true || fragment.first?.isWhitespace == true {
-                accumulator += fragment
-            } else if let first = fragment.first, (first.isLetter || first.isNumber) {
-                accumulator += " " + fragment
+                accumulator = boundedFragment
+            } else if accumulator.last?.isWhitespace == true || boundedFragment.first?.isWhitespace == true {
+                accumulator += boundedFragment
+            } else if let first = boundedFragment.first, (first.isLetter || first.isNumber) {
+                accumulator += " " + boundedFragment
             } else {
-                accumulator += fragment
+                accumulator += boundedFragment
             }
+            accumulator = rollingTail(accumulator, maxCharacters: maxInputTranscriptCharacters)
             return accumulator.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
@@ -54,7 +86,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
         mutating func appendInputTranscription(_ text: String) -> String? {
             let cleaned = Self.appendTranscriptFragment(text, to: &currentInputTranscriptAccumulator)
             guard !cleaned.isEmpty else { return nil }
-            currentSpokenQuestion = cleaned
+            currentSpokenQuestion = Self.rollingTail(cleaned, maxCharacters: Self.maxSpokenQuestionCharacters)
             return cleaned
         }
 
@@ -62,12 +94,21 @@ public final class GeminiLiveClient: @unchecked Sendable {
             var preview = currentInputTranscriptAccumulator
             let cleaned = Self.appendTranscriptFragment(text, to: &preview)
             guard !cleaned.isEmpty else { return nil }
-            currentSpokenQuestion = cleaned
+            currentSpokenQuestion = Self.rollingTail(cleaned, maxCharacters: Self.maxSpokenQuestionCharacters)
             return cleaned
         }
 
-        mutating func appendAnswerChunk(_ chunk: String) -> (qaID: UUID, question: String, fullAnswer: String) {
-            currentAnswerAccumulator += chunk
+        mutating func appendAnswerChunk(_ chunk: String) -> (qaID: UUID, question: String, fullAnswer: String, didAppend: Bool) {
+            var didAppend = false
+            if answerCharacterCount < Self.maxAnswerCharacters, !chunk.isEmpty {
+                let remaining = Self.maxAnswerCharacters - answerCharacterCount
+                let toAppend = Self.boundedPrefix(chunk, maxCharacters: remaining)
+                if !toAppend.isEmpty {
+                    currentAnswerAccumulator += toAppend
+                    answerCharacterCount += toAppend.count
+                    didAppend = true
+                }
+            }
             let qaID: UUID
             if let existing = currentQAId {
                 qaID = existing
@@ -75,15 +116,17 @@ public final class GeminiLiveClient: @unchecked Sendable {
                 let fresh = UUID()
                 currentQAId = fresh
                 qaID = fresh
+                didAppend = true
             }
             let question = !currentSpokenQuestion.isEmpty ? currentSpokenQuestion : "Live Question"
-            return (qaID, question, currentAnswerAccumulator)
+            return (qaID, question, currentAnswerAccumulator, didAppend)
         }
 
         mutating func handleInterruption() -> (qaID: UUID?, partialAnswer: String) {
             let qaID = currentQAId
             let partial = currentAnswerAccumulator
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             currentQAId = nil
             currentInputTranscriptAccumulator = ""
             currentSpokenQuestion = ""
@@ -94,6 +137,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
             let qaID = currentQAId
             let final = currentAnswerAccumulator
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             currentQAId = nil
             currentInputTranscriptAccumulator = ""
             currentSpokenQuestion = ""
@@ -103,14 +147,15 @@ public final class GeminiLiveClient: @unchecked Sendable {
         mutating func clearInFlightAnswer() -> UUID? {
             let qaID = currentQAId
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             currentQAId = nil
             return qaID
         }
 
         mutating func prepareManualTurn(qaID: UUID, question: String) {
             reset()
-            currentInputTranscriptAccumulator = question
-            currentSpokenQuestion = question
+            currentInputTranscriptAccumulator = Self.rollingTail(question, maxCharacters: Self.maxInputTranscriptCharacters)
+            currentSpokenQuestion = Self.boundedPrefix(question, maxCharacters: Self.maxSpokenQuestionCharacters)
             currentQAId = qaID
         }
 
@@ -125,6 +170,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
             currentInputTranscriptAccumulator = ""
             currentSpokenQuestion = ""
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             currentQAId = nil
         }
     }
@@ -143,6 +189,9 @@ public final class GeminiLiveClient: @unchecked Sendable {
     private var isSetupComplete: Bool = false
     private var isReconnecting: Bool = false
     private var reconnectAttempts: Int = 0
+    private var goAwayReconnectAttempts: Int = 0
+    private var lastGoAwayUptime: TimeInterval? = nil
+    internal var onGoAwayScheduleReconnectForTesting: ((Int, Double) -> Void)? = nil
     private var currentModel: String = GeminiLiveClient.defaultModel
     private var didFallbackToPreviousModel: Bool = false
     private var omitThinkingConfigForStandardModel: Bool = false
@@ -162,6 +211,8 @@ public final class GeminiLiveClient: @unchecked Sendable {
     private var _shouldSpeakAnswers: Bool = false
     private var _isReadyForInput: Bool = false
     private var _transcriptClearEpoch: UInt64 = 0
+    private var _pendingPlaybackBufferCount: Int = 0
+    private var _playbackQueueEpoch: UInt64 = 0
     private var _onPermanentFailure: ((Error) -> Void)?
     public var isReadyForInput: Bool {
         lock.lock()
@@ -308,6 +359,8 @@ public final class GeminiLiveClient: @unchecked Sendable {
         isRunning = true
         isReconnecting = false
         reconnectAttempts = 0
+        goAwayReconnectAttempts = 0
+        lastGoAwayUptime = nil
         connectWebSocket()
     }
 
@@ -325,6 +378,8 @@ public final class GeminiLiveClient: @unchecked Sendable {
         isRunning = false
         isSetupComplete = false
         isReconnecting = false
+        goAwayReconnectAttempts = 0
+        lastGoAwayUptime = nil
         didFallbackToPreviousModel = false
         omitThinkingConfigForStandardModel = false
         omitGoogleSearchForCurrentModel = false
@@ -544,6 +599,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
     private func disconnectWebSocket() {
         isSetupComplete = false
         setReadyForInput(false)
+        resetPlaybackBufferTracking()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
         session?.invalidateAndCancel()
@@ -697,7 +753,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
                       self.lifecycle.isActive(runID) else { return }
                 switch result {
                 case .success(let message):
-                    self.processWebSocketMessage(message)
+                    self.processWebSocketMessage(message, from: task)
                     if self.isRunning, self.webSocketTask === task, self.lifecycle.isActive(runID) {
                         self.listenForMessages()
                     }
@@ -709,8 +765,8 @@ public final class GeminiLiveClient: @unchecked Sendable {
         }
     }
 
-    private func processWebSocketMessage(_ message: URLSessionWebSocketTask.Message) {
-        guard let runID, lifecycle.isActive(runID) else { return }
+    private func processWebSocketMessage(_ message: URLSessionWebSocketTask.Message, from task: URLSessionWebSocketTask) {
+        guard let runID, lifecycle.isActive(runID), webSocketTask === task else { return }
         var rawData: Data?
         switch message {
         case .string(let text):
@@ -844,6 +900,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
                     // Audio PCM part if spoken answers are enabled
                     if let inlineData = part["inlineData"] as? [String: Any],
                        let base64 = inlineData["data"] as? String,
+                       base64.utf8.count <= Self.maxPlaybackBase64Bytes,
                        let pcmData = Data(base64Encoded: base64) {
                         playAudioPcmData(pcmData)
                     }
@@ -859,12 +916,101 @@ public final class GeminiLiveClient: @unchecked Sendable {
 
         // 3. GoAway Signal (Server indicates connection is retiring)
         if json["goAway"] != nil {
-            print("[GeminiLiveClient] Server sent GoAway. Gracefully reconnecting...")
-            finalizeCurrentAnswer()
-            queue.async { [weak self] in
-                guard let self = self, self.lifecycle.isActive(runID) else { return }
+            handleGoAway(from: task, runID: runID)
+            return
+        }
+    }
+
+    static func evaluateGoAway(
+        currentGoAwayAttempts: Int,
+        secondsSinceLastGoAway: TimeInterval?,
+        maxAttempts: Int = maxGoAwayReconnects,
+        resetWindowSeconds: TimeInterval = goAwayWindowResetSeconds
+    ) -> GoAwayAction {
+        let effectiveAttempts: Int
+        if let elapsed = secondsSinceLastGoAway, elapsed >= resetWindowSeconds {
+            effectiveAttempts = 0
+        } else {
+            effectiveAttempts = currentGoAwayAttempts
+        }
+        let nextAttempt = effectiveAttempts + 1
+        if nextAttempt > maxAttempts {
+            return .stopReconnectExhausted("Gemini Live repeatedly closed the connection (GoAway). Please restart listening.")
+        }
+        let backoff = min(8.0, Double(nextAttempt) * 1.5)
+        return .reconnect(attempt: nextAttempt, backoffSeconds: backoff)
+    }
+
+    private func handleGoAway(from task: URLSessionWebSocketTask, runID: UUID) {
+        guard lifecycle.isActive(runID), isRunning, !isReconnecting, webSocketTask === task else { return }
+        print("[GeminiLiveClient] Server sent GoAway. Disconnecting retiring socket...")
+        finalizeCurrentAnswer()
+        stopAudioPlayback()
+        disconnectWebSocket()
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = lastGoAwayUptime.map { now - $0 }
+        let action = Self.evaluateGoAway(
+            currentGoAwayAttempts: goAwayReconnectAttempts,
+            secondsSinceLastGoAway: elapsed
+        )
+        lastGoAwayUptime = now
+
+        switch action {
+        case .stopReconnectExhausted(let message):
+            stopPermanentFailure(status: "Connection Failed", message: message)
+
+        case .reconnect(let attempt, let backoff):
+            goAwayReconnectAttempts = attempt
+            isReconnecting = true
+            isSetupComplete = false
+            setReadyForInput(false)
+
+            if let hook = onGoAwayScheduleReconnectForTesting {
+                hook(attempt, backoff)
+                return
+            }
+
+            Task { @MainActor [owner = self.ownerSessionID, runID = self.runID] in
+                guard let runID, self.lifecycle.isActive(runID),
+                      AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == owner,
+                      AppState.shared.aiProvider == .gemini else { return }
+                AppState.shared.liveStreamingStatus = "Reconnecting in \(Int(ceil(backoff)))s..."
+            }
+
+            queue.asyncAfter(deadline: .now() + backoff) { [weak self] in
+                guard let self, self.isRunning, self.runID == runID,
+                      self.lifecycle.isActive(runID), self.webSocketTask == nil else { return }
+                self.isReconnecting = false
                 self.connectWebSocket()
             }
+        }
+    }
+
+    internal func configureGoAwayTestState(
+        activeTask: URLSessionWebSocketTask,
+        isReconnecting: Bool = false,
+        goAwayAttempts: Int = 0,
+        lastGoAwayUptime: TimeInterval? = nil
+    ) -> UUID {
+        let newRunID = lifecycle.begin() ?? (lifecycle.activeToken ?? UUID())
+        queue.sync {
+            self.runID = newRunID
+            self.webSocketTask = activeTask
+            self.isRunning = true
+            self.isReconnecting = isReconnecting
+            self.goAwayReconnectAttempts = goAwayAttempts
+            self.lastGoAwayUptime = lastGoAwayUptime
+        }
+        return newRunID
+    }
+
+    internal func simulateGoAwayMessageForTesting(
+        from task: URLSessionWebSocketTask
+    ) -> (socketCleared: Bool, isReconnecting: Bool, isRunning: Bool, goAwayAttempts: Int) {
+        queue.sync {
+            self.processWebSocketMessage(.string("{\"goAway\":{}}"), from: task)
+            return (self.webSocketTask == nil, self.isReconnecting, self.isRunning, self.goAwayReconnectAttempts)
         }
     }
 
@@ -881,6 +1027,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
 
     private func handleStreamingAnswerChunk(_ chunk: String) {
         let update = turnState.appendAnswerChunk(chunk)
+        guard update.didAppend else { return }
         let providerLabel = Self.displayLabel(for: currentModel)
         let sourceLabel = configuredSourceLabel
 
@@ -1151,6 +1298,8 @@ public final class GeminiLiveClient: @unchecked Sendable {
         isRunning = false
         isSetupComplete = false
         isReconnecting = false
+        goAwayReconnectAttempts = 0
+        lastGoAwayUptime = nil
         hasOutputTranscriptionInTurn = false
         disconnectWebSocket()
         pendingAudioData.removeAll()
@@ -1211,12 +1360,47 @@ public final class GeminiLiveClient: @unchecked Sendable {
         self.audioPlayerNode = player
     }
 
+    internal func tryReservePlaybackBufferSlot(byteCount: Int) -> UInt64? {
+        guard byteCount >= 2, byteCount <= Self.maxPlaybackChunkBytes else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard _pendingPlaybackBufferCount < Self.maxPendingPlaybackBuffers else { return nil }
+        _pendingPlaybackBufferCount += 1
+        return _playbackQueueEpoch
+    }
+
+    internal func releasePlaybackBufferSlot(epoch: UInt64) {
+        lock.lock()
+        if _playbackQueueEpoch == epoch && _pendingPlaybackBufferCount > 0 {
+            _pendingPlaybackBufferCount -= 1
+        }
+        lock.unlock()
+    }
+
+    internal func resetPlaybackBufferTracking() {
+        lock.lock()
+        _playbackQueueEpoch &+= 1
+        _pendingPlaybackBufferCount = 0
+        lock.unlock()
+    }
+
+    internal var pendingPlaybackBufferCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pendingPlaybackBufferCount
+    }
+
     private func playAudioPcmData(_ pcm16Data: Data) {
         guard let runID, lifecycle.isActive(runID), shouldSpeakAnswers, !wasPaused else { return }
+        guard let playbackEpoch = tryReservePlaybackBufferSlot(byteCount: pcm16Data.count) else { return }
+
         if audioEngine == nil {
             setupAudioPlayer()
         }
-        guard let engine = audioEngine, let format = audioOutputFormat, let player = audioPlayerNode else { return }
+        guard let engine = audioEngine, let format = audioOutputFormat, let player = audioPlayerNode else {
+            releasePlaybackBufferSlot(epoch: playbackEpoch)
+            return
+        }
 
         if !engine.isRunning {
             do {
@@ -1231,10 +1415,16 @@ public final class GeminiLiveClient: @unchecked Sendable {
         }
 
         let sampleCount = pcm16Data.count / 2
-        guard sampleCount > 0, let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)) else { return }
+        guard sampleCount > 0, let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)) else {
+            releasePlaybackBufferSlot(epoch: playbackEpoch)
+            return
+        }
         pcmBuffer.frameLength = AVAudioFrameCount(sampleCount)
 
-        guard let channelData = pcmBuffer.floatChannelData?[0] else { return }
+        guard let channelData = pcmBuffer.floatChannelData?[0] else {
+            releasePlaybackBufferSlot(epoch: playbackEpoch)
+            return
+        }
         pcm16Data.withUnsafeBytes { rawBuffer in
             let int16Ptr = rawBuffer.bindMemory(to: Int16.self)
             for i in 0..<sampleCount {
@@ -1243,14 +1433,18 @@ public final class GeminiLiveClient: @unchecked Sendable {
             }
         }
 
-        player.scheduleBuffer(pcmBuffer, at: nil, options: [], completionHandler: nil)
+        player.scheduleBuffer(pcmBuffer, at: nil, options: []) { [weak self] in
+            self?.releasePlaybackBufferSlot(epoch: playbackEpoch)
+        }
     }
 
     private func stopAudioPlayback() {
+        resetPlaybackBufferTracking()
         audioPlayerNode?.stop()
     }
 
     private func shutdownAudioPlayback() {
+        resetPlaybackBufferTracking()
         audioPlayerNode?.stop()
         audioEngine?.stop()
         audioPlayerNode = nil

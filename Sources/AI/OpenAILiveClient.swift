@@ -8,6 +8,9 @@ public final class OpenAILiveClient: @unchecked Sendable {
     static let primaryModelName = "gpt-live-1.1"
     static let fallbackModelName = "gpt-realtime-2.1"
     static let maxReconnectAttempts = 3
+    static let maxPlaybackChunkBytes = 96_000
+    static let maxPlaybackBase64Bytes = ((maxPlaybackChunkBytes + 2) / 3) * 4
+    static let maxPendingPlaybackBuffers = 64
 
     enum FailureAction: Equatable {
         case fallbackToRealtimeModel(String)
@@ -18,6 +21,11 @@ public final class OpenAILiveClient: @unchecked Sendable {
     }
 
     struct TurnState {
+        static let maxPendingTranscriptCount = 40
+        static let maxTranscriptCharacters = 800
+        static let maxSpokenQuestionCharacters = 1_000
+        static let maxAnswerCharacters = 32_000
+
         private(set) var latestUserItemID: String? = nil
         private(set) var currentSpokenQuestion: String = ""
         private(set) var currentAnswerAccumulator: String = ""
@@ -25,22 +33,44 @@ public final class OpenAILiveClient: @unchecked Sendable {
         private(set) var activeResponseUserItemID: String? = nil
         private(set) var isAudioMutedForInterruption: Bool = false
 
+        private var answerCharacterCount: Int = 0
         private var qaIDByUserItemID: [String: UUID] = [:]
         private var preboundQAIDByUserItemID: [String: UUID] = [:]
         private var userItemIDOrder: [String] = []
         private var pendingTranscriptByUserItemID: [String: String] = [:]
+        private var pendingTranscriptOrder: [String] = []
         private var lastUnlabeledQAID: UUID? = nil
 
+        internal var pendingTranscriptCount: Int { pendingTranscriptByUserItemID.count }
+        internal func pendingTranscript(for itemID: String) -> String? { pendingTranscriptByUserItemID[itemID] }
+
+        private static func rollingTail(_ text: String, maxCharacters: Int) -> String {
+            guard maxCharacters > 0, text.count > maxCharacters else { return text }
+            let startIdx = text.index(text.endIndex, offsetBy: -maxCharacters)
+            return String(text[startIdx...])
+        }
+
+        private static func boundedPrefix(_ text: String, maxCharacters: Int) -> String {
+            guard maxCharacters > 0,
+                  let cutoff = text.index(text.startIndex, offsetBy: maxCharacters, limitedBy: text.endIndex),
+                  cutoff < text.endIndex else {
+                return text
+            }
+            return String(text[..<cutoff])
+        }
+
         mutating func prepareManualTurn(qaID: UUID, itemID: String, question: String) {
+            let boundedQuestion = Self.boundedPrefix(question, maxCharacters: Self.maxSpokenQuestionCharacters)
             latestUserItemID = itemID
-            currentSpokenQuestion = question
+            currentSpokenQuestion = boundedQuestion
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             activeResponseQAID = qaID
             activeResponseUserItemID = itemID
             isAudioMutedForInterruption = false
             preboundQAIDByUserItemID[itemID] = qaID
             recordMapping(userItemID: itemID, qaID: qaID)
-            pendingTranscriptByUserItemID[itemID] = question
+            recordPendingTranscript(boundedQuestion, for: itemID)
             lastUnlabeledQAID = nil
         }
 
@@ -50,12 +80,13 @@ public final class OpenAILiveClient: @unchecked Sendable {
             activeResponseQAID = nil
             activeResponseUserItemID = nil
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             currentSpokenQuestion = ""
             isAudioMutedForInterruption = true
             if let itemID, !itemID.isEmpty {
                 latestUserItemID = itemID
                 if let early = pendingTranscriptByUserItemID[itemID] {
-                    currentSpokenQuestion = early
+                    currentSpokenQuestion = Self.boundedPrefix(early, maxCharacters: Self.maxSpokenQuestionCharacters)
                 }
             } else {
                 latestUserItemID = nil
@@ -67,23 +98,35 @@ public final class OpenAILiveClient: @unchecked Sendable {
             guard let itemID, !itemID.isEmpty else { return }
             if latestUserItemID != itemID {
                 latestUserItemID = itemID
-                currentSpokenQuestion = pendingTranscriptByUserItemID[itemID] ?? ""
+                let stored = pendingTranscriptByUserItemID[itemID] ?? ""
+                currentSpokenQuestion = Self.boundedPrefix(stored, maxCharacters: Self.maxSpokenQuestionCharacters)
             }
         }
 
         mutating func onResponseCreated() {
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             activeResponseQAID = nil
             isAudioMutedForInterruption = false
             activeResponseUserItemID = latestUserItemID
             if let userItemID = activeResponseUserItemID {
-                currentSpokenQuestion = pendingTranscriptByUserItemID[userItemID] ?? ""
+                let stored = pendingTranscriptByUserItemID[userItemID] ?? ""
+                currentSpokenQuestion = Self.boundedPrefix(stored, maxCharacters: Self.maxSpokenQuestionCharacters)
             }
         }
 
-        mutating func onAnswerDelta(_ delta: String) -> (qaID: UUID, question: String, fullAnswer: String) {
+        mutating func onAnswerDelta(_ delta: String) -> (qaID: UUID, question: String, fullAnswer: String, didAppend: Bool) {
             isAudioMutedForInterruption = false
-            currentAnswerAccumulator += delta
+            var didAppend = false
+            if answerCharacterCount < Self.maxAnswerCharacters, !delta.isEmpty {
+                let remaining = Self.maxAnswerCharacters - answerCharacterCount
+                let toAppend = Self.boundedPrefix(delta, maxCharacters: remaining)
+                if !toAppend.isEmpty {
+                    currentAnswerAccumulator += toAppend
+                    answerCharacterCount += toAppend.count
+                    didAppend = true
+                }
+            }
             let qaID: UUID
             if let existing = activeResponseQAID {
                 qaID = existing
@@ -98,10 +141,11 @@ public final class OpenAILiveClient: @unchecked Sendable {
                 }
                 activeResponseQAID = fresh
                 qaID = fresh
+                didAppend = true
                 if let userItemID, !userItemID.isEmpty {
                     recordMapping(userItemID: userItemID, qaID: fresh)
                     if let earlyTranscript = pendingTranscriptByUserItemID[userItemID], !earlyTranscript.isEmpty {
-                        currentSpokenQuestion = earlyTranscript
+                        currentSpokenQuestion = Self.boundedPrefix(earlyTranscript, maxCharacters: Self.maxSpokenQuestionCharacters)
                     }
                 }
                 if currentSpokenQuestion.isEmpty {
@@ -111,21 +155,19 @@ public final class OpenAILiveClient: @unchecked Sendable {
                 }
             }
             let question = !currentSpokenQuestion.isEmpty ? currentSpokenQuestion : "Live Question"
-            return (qaID, question, currentAnswerAccumulator)
+            return (qaID, question, currentAnswerAccumulator, didAppend)
         }
 
         mutating func onInputTranscriptionCompleted(itemID: String?, transcript: String) -> (cleanedTranscript: String, targetQAID: UUID?)? {
-            let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { return nil }
+            let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let cleaned = Self.rollingTail(trimmed, maxCharacters: Self.maxTranscriptCharacters)
 
             if let itemID, !itemID.isEmpty {
-                pendingTranscriptByUserItemID[itemID] = cleaned
-                if pendingTranscriptByUserItemID.count > 40, let oldest = userItemIDOrder.first {
-                    pendingTranscriptByUserItemID.removeValue(forKey: oldest)
-                }
+                recordPendingTranscript(cleaned, for: itemID)
                 if itemID == activeResponseUserItemID
                     || (activeResponseQAID == nil && (latestUserItemID == nil || latestUserItemID == itemID)) {
-                    currentSpokenQuestion = cleaned
+                    currentSpokenQuestion = Self.boundedPrefix(cleaned, maxCharacters: Self.maxSpokenQuestionCharacters)
                     if latestUserItemID == nil {
                         latestUserItemID = itemID
                     }
@@ -137,7 +179,7 @@ public final class OpenAILiveClient: @unchecked Sendable {
                 return (cleaned, targetID)
             } else {
                 if let activeID = activeResponseQAID {
-                    currentSpokenQuestion = cleaned
+                    currentSpokenQuestion = Self.boundedPrefix(cleaned, maxCharacters: Self.maxSpokenQuestionCharacters)
                     if lastUnlabeledQAID == activeID {
                         lastUnlabeledQAID = nil
                     }
@@ -146,7 +188,7 @@ public final class OpenAILiveClient: @unchecked Sendable {
                     lastUnlabeledQAID = nil
                     return (cleaned, unlabeledID)
                 } else {
-                    currentSpokenQuestion = cleaned
+                    currentSpokenQuestion = Self.boundedPrefix(cleaned, maxCharacters: Self.maxSpokenQuestionCharacters)
                     return (cleaned, nil)
                 }
             }
@@ -155,14 +197,16 @@ public final class OpenAILiveClient: @unchecked Sendable {
         mutating func onResponseDone(fallbackTranscript: String?) -> (qaID: UUID?, question: String, finalAnswer: String) {
             if currentAnswerAccumulator.isEmpty,
                let fallback = fallbackTranscript, !fallback.isEmpty {
-                currentAnswerAccumulator = fallback
+                let boundedFallback = Self.boundedPrefix(fallback, maxCharacters: Self.maxAnswerCharacters)
+                currentAnswerAccumulator = boundedFallback
+                answerCharacterCount = boundedFallback.count
                 if activeResponseQAID == nil {
                     let fresh = UUID()
                     activeResponseQAID = fresh
                     if let userItemID = activeResponseUserItemID ?? latestUserItemID, !userItemID.isEmpty {
                         recordMapping(userItemID: userItemID, qaID: fresh)
                         if let early = pendingTranscriptByUserItemID[userItemID], !early.isEmpty {
-                            currentSpokenQuestion = early
+                            currentSpokenQuestion = Self.boundedPrefix(early, maxCharacters: Self.maxSpokenQuestionCharacters)
                         }
                     }
                     if currentSpokenQuestion.isEmpty {
@@ -178,12 +222,16 @@ public final class OpenAILiveClient: @unchecked Sendable {
 
             // Clear turn-scoped question & answer state so Turn 1 never leaks onto Turn 2+
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             currentSpokenQuestion = ""
             activeResponseQAID = nil
             activeResponseUserItemID = nil
-            if let completedUserItemID, latestUserItemID == completedUserItemID {
-                latestUserItemID = nil
-            } else if completedUserItemID == nil && qaID != nil {
+            if let completedUserItemID {
+                removePendingTranscript(for: completedUserItemID)
+                if latestUserItemID == completedUserItemID {
+                    latestUserItemID = nil
+                }
+            } else if qaID != nil {
                 latestUserItemID = nil
             }
             return (qaID, resolvedQuestion, finalAnswer)
@@ -192,6 +240,7 @@ public final class OpenAILiveClient: @unchecked Sendable {
         mutating func clearInFlightResponse() -> UUID? {
             let qaID = activeResponseQAID
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             currentSpokenQuestion = ""
             activeResponseQAID = nil
             activeResponseUserItemID = nil
@@ -202,6 +251,7 @@ public final class OpenAILiveClient: @unchecked Sendable {
             latestUserItemID = nil
             currentSpokenQuestion = ""
             currentAnswerAccumulator = ""
+            answerCharacterCount = 0
             activeResponseQAID = nil
             activeResponseUserItemID = nil
             isAudioMutedForInterruption = false
@@ -209,7 +259,26 @@ public final class OpenAILiveClient: @unchecked Sendable {
             preboundQAIDByUserItemID.removeAll()
             userItemIDOrder.removeAll()
             pendingTranscriptByUserItemID.removeAll()
+            pendingTranscriptOrder.removeAll()
             lastUnlabeledQAID = nil
+        }
+
+        private mutating func recordPendingTranscript(_ transcript: String, for itemID: String) {
+            if pendingTranscriptByUserItemID[itemID] == nil {
+                pendingTranscriptOrder.append(itemID)
+            }
+            pendingTranscriptByUserItemID[itemID] = transcript
+            while pendingTranscriptByUserItemID.count > Self.maxPendingTranscriptCount,
+                  !pendingTranscriptOrder.isEmpty {
+                let oldest = pendingTranscriptOrder.removeFirst()
+                pendingTranscriptByUserItemID.removeValue(forKey: oldest)
+            }
+        }
+
+        private mutating func removePendingTranscript(for itemID: String) {
+            if pendingTranscriptByUserItemID.removeValue(forKey: itemID) != nil {
+                pendingTranscriptOrder.removeAll { $0 == itemID }
+            }
         }
 
         private mutating func recordMapping(userItemID: String, qaID: UUID) {
@@ -218,7 +287,7 @@ public final class OpenAILiveClient: @unchecked Sendable {
                 if userItemIDOrder.count > 30 {
                     let evicted = userItemIDOrder.removeFirst()
                     qaIDByUserItemID.removeValue(forKey: evicted)
-                    pendingTranscriptByUserItemID.removeValue(forKey: evicted)
+                    removePendingTranscript(for: evicted)
                 }
             }
             qaIDByUserItemID[userItemID] = qaID
@@ -257,6 +326,8 @@ public final class OpenAILiveClient: @unchecked Sendable {
     private let lock = NSLock()
     private var _shouldSpeakAnswers: Bool = false
     private var _isReadyForInput: Bool = false
+    private var _pendingPlaybackBufferCount: Int = 0
+    private var _playbackQueueEpoch: UInt64 = 0
     private var _onPermanentFailure: ((Error) -> Void)?
     public var isReadyForInput: Bool {
         lock.lock()
@@ -612,6 +683,7 @@ public final class OpenAILiveClient: @unchecked Sendable {
     private func disconnectWebSocket() {
         isSessionConfigured = false
         setReadyForInput(false)
+        resetPlaybackBufferTracking()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
         session?.invalidateAndCancel()
@@ -898,6 +970,7 @@ public final class OpenAILiveClient: @unchecked Sendable {
         case "response.output_audio.delta", "response.audio.delta":
             guard !turnState.isAudioMutedForInterruption else { break }
             if let base64 = json["delta"] as? String,
+               base64.utf8.count <= Self.maxPlaybackBase64Bytes,
                let pcmData = Data(base64Encoded: base64) {
                 playAudioPcmData(pcmData)
             }
@@ -931,6 +1004,7 @@ public final class OpenAILiveClient: @unchecked Sendable {
 
     private func handleStreamingAnswerChunk(_ chunk: String) {
         let update = turnState.onAnswerDelta(chunk)
+        guard update.didAppend else { return }
         let providerLabel = Self.displayLabel(for: currentModel)
         let sourceLabel = configuredSourceLabel
 
@@ -1313,12 +1387,51 @@ public final class OpenAILiveClient: @unchecked Sendable {
         self.audioPlayerNode = player
     }
 
+    internal static func makeForTesting() -> OpenAILiveClient {
+        OpenAILiveClient()
+    }
+
+    internal func tryReservePlaybackBufferSlot(byteCount: Int) -> UInt64? {
+        guard byteCount >= 2, byteCount <= Self.maxPlaybackChunkBytes else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard _pendingPlaybackBufferCount < Self.maxPendingPlaybackBuffers else { return nil }
+        _pendingPlaybackBufferCount += 1
+        return _playbackQueueEpoch
+    }
+
+    internal func releasePlaybackBufferSlot(epoch: UInt64) {
+        lock.lock()
+        if _playbackQueueEpoch == epoch && _pendingPlaybackBufferCount > 0 {
+            _pendingPlaybackBufferCount -= 1
+        }
+        lock.unlock()
+    }
+
+    internal func resetPlaybackBufferTracking() {
+        lock.lock()
+        _playbackQueueEpoch &+= 1
+        _pendingPlaybackBufferCount = 0
+        lock.unlock()
+    }
+
+    internal var pendingPlaybackBufferCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pendingPlaybackBufferCount
+    }
+
     private func playAudioPcmData(_ pcm16Data: Data) {
         guard let runID, lifecycle.isActive(runID), shouldSpeakAnswers, !wasPaused else { return }
+        guard let playbackEpoch = tryReservePlaybackBufferSlot(byteCount: pcm16Data.count) else { return }
+
         if audioEngine == nil {
             setupAudioPlayer()
         }
-        guard let engine = audioEngine, let format = audioOutputFormat, let player = audioPlayerNode else { return }
+        guard let engine = audioEngine, let format = audioOutputFormat, let player = audioPlayerNode else {
+            releasePlaybackBufferSlot(epoch: playbackEpoch)
+            return
+        }
 
         if !engine.isRunning {
             do {
@@ -1333,10 +1446,16 @@ public final class OpenAILiveClient: @unchecked Sendable {
         }
 
         let sampleCount = pcm16Data.count / 2
-        guard sampleCount > 0, let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)) else { return }
+        guard sampleCount > 0, let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)) else {
+            releasePlaybackBufferSlot(epoch: playbackEpoch)
+            return
+        }
         pcmBuffer.frameLength = AVAudioFrameCount(sampleCount)
 
-        guard let channelData = pcmBuffer.floatChannelData?[0] else { return }
+        guard let channelData = pcmBuffer.floatChannelData?[0] else {
+            releasePlaybackBufferSlot(epoch: playbackEpoch)
+            return
+        }
         pcm16Data.withUnsafeBytes { rawBuffer in
             let int16Ptr = rawBuffer.bindMemory(to: Int16.self)
             for i in 0..<sampleCount {
@@ -1345,14 +1464,18 @@ public final class OpenAILiveClient: @unchecked Sendable {
             }
         }
 
-        player.scheduleBuffer(pcmBuffer, at: nil, options: [], completionHandler: nil)
+        player.scheduleBuffer(pcmBuffer, at: nil, options: []) { [weak self] in
+            self?.releasePlaybackBufferSlot(epoch: playbackEpoch)
+        }
     }
 
     private func stopAudioPlayback() {
+        resetPlaybackBufferTracking()
         audioPlayerNode?.stop()
     }
 
     private func shutdownAudioPlayback() {
+        resetPlaybackBufferTracking()
         audioPlayerNode?.stop()
         audioEngine?.stop()
         audioPlayerNode = nil

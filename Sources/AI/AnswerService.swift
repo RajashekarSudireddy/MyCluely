@@ -34,6 +34,7 @@ enum AnswerServiceError: LocalizedError, Equatable {
     case authenticationFailed(statusCode: Int)
     case rateLimited
     case httpStatus(Int)
+    case responseTooLarge
     case unexpectedFormat
 
     var errorDescription: String? {
@@ -44,6 +45,8 @@ enum AnswerServiceError: LocalizedError, Equatable {
             return "API quota or rate limit exceeded. Wait a moment or check your billing quota."
         case .httpStatus(let code):
             return "HTTP \(code) error."
+        case .responseTooLarge:
+            return "Provider response exceeded the maximum allowed size."
         case .unexpectedFormat:
             return "Unexpected response format."
         }
@@ -56,6 +59,8 @@ public final class AnswerService {
 
     nonisolated static let maxTranscriptContextCharacters = 600
     nonisolated static let maxOutputTokens = 1024
+    nonisolated static let maxResponseBytes = 1_048_576
+    nonisolated static let maxAnswerCharacters = 32_000
 
     nonisolated static func buildSystemPrompt(
         isLiveAudioStream: Bool = false
@@ -119,6 +124,12 @@ public final class AnswerService {
         self.session = URLSession(configuration: .ephemeral)
         self.requestOverride = nil
         self.promptRequestOverride = promptRequest
+    }
+
+    init(session: URLSession) {
+        self.session = session
+        self.requestOverride = nil
+        self.promptRequestOverride = nil
     }
 
     public func cancelAll() {
@@ -213,7 +224,7 @@ public final class AnswerService {
                     }
                     guard canContinue() else { return }
                     var updated = item
-                    updated.answer = answer
+                    updated.answer = Self.boundedAnswerText(answer)
                     updated.status = .completed
                     updated.providerLabel = Self.providerDisplayLabel(for: model, backend: backend)
                     onUpdate(updated)
@@ -234,6 +245,8 @@ public final class AnswerService {
                         capturedErrorMessage = backend == .openRouter
                             ? "OpenRouter rate limit or credit quota exceeded. Wait a moment or check your OpenRouter balance."
                             : "Gemini API quota or rate limit exceeded. Wait a moment or check your billing quota."
+                    } else if case .responseTooLarge = error as? AnswerServiceError {
+                        capturedErrorMessage = "Provider response exceeded the maximum allowed size."
                     } else if (error as? URLError)?.code == .timedOut {
                         capturedErrorMessage = "Request timed out. Check your network connection."
                     } else {
@@ -311,7 +324,7 @@ public final class AnswerService {
             return .invalidKey("Enter an API key before testing.")
         }
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await Self.readBoundedResponseData(for: request, using: session)
             guard let http = response as? HTTPURLResponse else {
                 return .failed("Received an unexpected response from provider.")
             }
@@ -331,6 +344,8 @@ public final class AnswerService {
             default:
                 return .failed("Provider returned HTTP \(http.statusCode).")
             }
+        } catch AnswerServiceError.responseTooLarge {
+            return .failed("Provider response exceeded the maximum allowed size.")
         } catch is CancellationError {
             return .failed("Verification cancelled.")
         } catch let urlError as URLError where urlError.code == .cancelled {
@@ -456,6 +471,47 @@ public final class AnswerService {
         ]
     }
 
+    nonisolated static func boundedAnswerText(_ raw: String) -> String {
+        guard let cutoff = raw.index(raw.startIndex, offsetBy: maxAnswerCharacters, limitedBy: raw.endIndex),
+              cutoff < raw.endIndex else {
+            return raw
+        }
+        return String(raw[..<cutoff])
+    }
+
+    nonisolated static func readBoundedResponseData(
+        for request: URLRequest,
+        using session: URLSession,
+        maxBytes: Int = maxResponseBytes
+    ) async throws -> (Data, URLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        if response.expectedContentLength > Int64(maxBytes) {
+            bytes.task.cancel()
+            throw AnswerServiceError.responseTooLarge
+        }
+        var data = Data()
+        if response.expectedContentLength > 0 {
+            data.reserveCapacity(min(Int(response.expectedContentLength), maxBytes))
+        }
+        var chunk: [UInt8] = []
+        chunk.reserveCapacity(8192)
+        for try await byte in bytes {
+            if data.count + chunk.count >= maxBytes {
+                bytes.task.cancel()
+                throw AnswerServiceError.responseTooLarge
+            }
+            chunk.append(byte)
+            if chunk.count >= 8192 {
+                data.append(contentsOf: chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        if !chunk.isEmpty {
+            data.append(contentsOf: chunk)
+        }
+        return (data, response)
+    }
+
     nonisolated static func extractAnswerText(from data: Data) throws -> String {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let candidates = json["candidates"] as? [[String: Any]],
@@ -476,7 +532,7 @@ public final class AnswerService {
         guard !answerText.isEmpty else {
             throw AnswerServiceError.unexpectedFormat
         }
-        return answerText
+        return boundedAnswerText(answerText)
     }
 
     nonisolated static func extractOpenRouterAnswerText(from data: Data) throws -> String {
@@ -505,7 +561,7 @@ public final class AnswerService {
         guard !answerText.isEmpty else {
             throw AnswerServiceError.unexpectedFormat
         }
-        return answerText
+        return boundedAnswerText(answerText)
     }
 
     private func callGeminiAPI(userPrompt: String, apiKey: String, model: String) async throws -> String {
@@ -554,7 +610,7 @@ public final class AnswerService {
         )
         request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await Self.readBoundedResponseData(for: request, using: session)
 
         if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
             let code = httpResponse.statusCode
@@ -576,7 +632,9 @@ public final class AnswerService {
     }
 
     private func callOpenRouterAPI(userPrompt: String, apiKey: String, model: String) async throws -> String {
-        let url = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
+        guard let url = URL(string: "https://openrouter.ai/api/v1/chat/completions") else {
+            throw AnswerServiceError.unexpectedFormat
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -588,7 +646,7 @@ public final class AnswerService {
         let payload = Self.makeOpenRouterRequestPayload(userPrompt: userPrompt, model: model)
         request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await Self.readBoundedResponseData(for: request, using: session)
 
         if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
             let code = httpResponse.statusCode

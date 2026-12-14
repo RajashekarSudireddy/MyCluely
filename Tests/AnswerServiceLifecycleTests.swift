@@ -52,6 +52,33 @@ private final class AnswerSuspension {
     }
 }
 
+private final class MockBoundedURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) -> (statusCode: Int, headers: [String: String], chunks: [Data]))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let config = Self.handler?(request) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: config.statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: config.headers
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        for chunk in config.chunks {
+            client?.urlProtocol(self, didLoad: chunk)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 @main
 struct AnswerServiceLifecycleTestsRunner {
     private static let fixtureKey = "fixture-key"
@@ -85,7 +112,8 @@ struct AnswerServiceLifecycleTestsRunner {
         await testTranscriptContextInclusionAndBounding()
         testPayloadTokenBudgetAndThoughtFiltering()
         await testOpenRouterFallbackChain()
-        print("PASS: answer cancellation, stale response isolation, dismissed items, fallback suppression, successful fallback, missing-key handling, 401/403 fast-fail, transcript context, 1024 token budget, OpenRouter support")
+        await testBoundedHTTPResponsesAndAnswerCharacterCap()
+        print("PASS: answer cancellation, stale response isolation, dismissed items, fallback suppression, successful fallback, missing-key handling, 401/403 fast-fail, transcript context, 1024 token budget, OpenRouter support, 1 MB response cap and 32k answer cap")
     }
 
     @MainActor
@@ -401,5 +429,90 @@ struct AnswerServiceLifecycleTestsRunner {
         check(openAIReq?.value(forHTTPHeaderField: "Authorization") == "Bearer \(fixtureKey)", "OpenAI key verification uses Authorization Bearer header")
         let openRouterReq = AnswerService.makeVerificationRequest(apiKey: fixtureKey, provider: .openRouter)
         check(openRouterReq?.value(forHTTPHeaderField: "Authorization") == "Bearer \(fixtureKey)" && openRouterReq?.value(forHTTPHeaderField: "X-Title") == "MyCluely", "OpenRouter key verification uses Authorization Bearer and app headers")
+    }
+
+    @MainActor
+    private static func testBoundedHTTPResponsesAndAnswerCharacterCap() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockBoundedURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+        defer { MockBoundedURLProtocol.handler = nil }
+
+        let testURL = URL(string: "https://example.invalid/v1/test")!
+
+        // 1. Oversized Content-Length (> 1 MB) must be rejected immediately
+        MockBoundedURLProtocol.handler = { _ in
+            (
+                statusCode: 200,
+                headers: ["Content-Length": "\(AnswerService.maxResponseBytes + 1)"],
+                chunks: [Data(repeating: 0x41, count: 64)]
+            )
+        }
+        var headerCapThrew = false
+        do {
+            _ = try await AnswerService.readBoundedResponseData(for: URLRequest(url: testURL), using: mockSession)
+        } catch AnswerServiceError.responseTooLarge {
+            headerCapThrew = true
+        } catch {
+            check(false, "Expected AnswerServiceError.responseTooLarge on oversized Content-Length, got \(error)")
+        }
+        check(headerCapThrew, "Reject HTTP responses whose Content-Length exceeds 1 MB")
+
+        // 2. Streaming/chunked response without Content-Length exceeding 1 MB must abort cleanly
+        let chunkSize = 65_536
+        let overflowChunks = Array(repeating: Data(repeating: 0x42, count: chunkSize), count: 16) + [Data([0x43])]
+        MockBoundedURLProtocol.handler = { _ in
+            (statusCode: 200, headers: [:], chunks: overflowChunks)
+        }
+        var streamCapThrew = false
+        do {
+            _ = try await AnswerService.readBoundedResponseData(for: URLRequest(url: testURL), using: mockSession)
+        } catch AnswerServiceError.responseTooLarge {
+            streamCapThrew = true
+        } catch {
+            check(false, "Expected AnswerServiceError.responseTooLarge on > 1 MB stream, got \(error)")
+        }
+        check(streamCapThrew, "Abort streaming HTTP responses once received bytes exceed 1 MB")
+
+        // 3. verifyAPIKey using bounded reader fails cleanly on oversized response
+        let boundedService = AnswerService(session: mockSession)
+        let verifyResult = await boundedService.verifyAPIKey(fixtureKey, provider: .gemini)
+        if case .failed(let msg) = verifyResult {
+            check(msg.localizedCaseInsensitiveContains("size"), "Surface size-limit failure from verifyAPIKey on oversized body")
+        } else {
+            check(false, "Expected .failed from verifyAPIKey on oversized response")
+        }
+
+        // 4. Valid response within 1 MB succeeds
+        let smallBody = Data("{\"ok\":true}".utf8)
+        MockBoundedURLProtocol.handler = { _ in
+            (statusCode: 200, headers: ["Content-Length": "\(smallBody.count)"], chunks: [smallBody])
+        }
+        do {
+            let (received, _) = try await AnswerService.readBoundedResponseData(for: URLRequest(url: testURL), using: mockSession)
+            check(received == smallBody, "Accept bounded HTTP response within 1 MB limit")
+        } catch {
+            check(false, "Expected valid <= 1 MB HTTP response to succeed, got \(error)")
+        }
+
+        // 5. Gemini and OpenRouter extracted answers are capped at 32,000 characters
+        let oversizedText = String(repeating: "G", count: AnswerService.maxAnswerCharacters + 8_000)
+        let oversizedGeminiJSON: [String: Any] = [
+            "candidates": [
+                ["content": ["parts": [["text": oversizedText]]]]
+            ]
+        ]
+        let oversizedGeminiData = try! JSONSerialization.data(withJSONObject: oversizedGeminiJSON)
+        let boundedGemini = try! AnswerService.extractAnswerText(from: oversizedGeminiData)
+        check(boundedGemini.count == AnswerService.maxAnswerCharacters, "Cap extracted Gemini REST answer at 32,000 characters")
+
+        let oversizedOpenRouterJSON: [String: Any] = [
+            "choices": [
+                ["message": ["content": oversizedText]]
+            ]
+        ]
+        let oversizedOpenRouterData = try! JSONSerialization.data(withJSONObject: oversizedOpenRouterJSON)
+        let boundedOpenRouter = try! AnswerService.extractOpenRouterAnswerText(from: oversizedOpenRouterData)
+        check(boundedOpenRouter.count == AnswerService.maxAnswerCharacters, "Cap extracted OpenRouter REST answer at 32,000 characters")
     }
 }

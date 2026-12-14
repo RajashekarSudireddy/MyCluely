@@ -20,6 +20,7 @@ struct OpenAILiveClientTestsRunner {
         testOpenAIModelFallbackAndBoundedReconnect()
         testOpenAIPerTurnQuestionIsolationAndLateWhisper()
         testGeminiTurnAccumulationInterruptionAndSetupRetry()
+        testLiveClientMemoryBoundsPlaybackCapsAndGoAwayBudget()
         testLiveOpenAIRealtimeHandshake()
 
         print("\n🎉 ALL OpenAILiveClient & GeminiLiveClient tests passed successfully!")
@@ -423,6 +424,230 @@ struct OpenAILiveClientTestsRunner {
         check(clientContent?["turnComplete"] as? Bool == true, "Gemini clientContent text turn marks turnComplete true")
 
         print("   ✅ Gemini Live input accumulation, thought filter, manual text turn, interruption, and setup retry verified")
+    }
+
+    // MARK: - 6B. Test Memory Bounds, Playback Queue Caps, FIFO Eviction & GoAway Budget
+    static func testLiveClientMemoryBoundsPlaybackCapsAndGoAwayBudget() {
+        print("▶️ [Test 6B] Testing Gemini/OpenAI TurnState caps, playback queue caps, FIFO eviction & GoAway budget...")
+
+        // 1. GeminiLiveClient.TurnState rolling 800-char input transcript, 1,000-char question, 32,000-char answer caps
+        var geminiTurn = GeminiLiveClient.TurnState()
+        for idx in 0..<40 {
+            _ = geminiTurn.appendInputTranscription("segment_\(idx)_" + String(repeating: "w", count: 35))
+        }
+        check(
+            geminiTurn.currentInputTranscriptAccumulator.count <= GeminiLiveClient.TurnState.maxInputTranscriptCharacters,
+            "Gemini input transcript accumulator must stay bounded at <= 800 chars"
+        )
+        check(
+            geminiTurn.currentInputTranscriptAccumulator.contains("segment_39_")
+                && !geminiTurn.currentInputTranscriptAccumulator.contains("segment_0_"),
+            "Gemini input transcript accumulator must keep the rolling tail"
+        )
+
+        geminiTurn.prepareManualTurn(qaID: UUID(), question: String(repeating: "Q", count: 1_500))
+        check(
+            geminiTurn.currentSpokenQuestion.count == GeminiLiveClient.TurnState.maxSpokenQuestionCharacters,
+            "Gemini spoken question must be capped at 1,000 chars"
+        )
+
+        let chunk5k = String(repeating: "A", count: 5_000)
+        for _ in 0..<7 {
+            _ = geminiTurn.appendAnswerChunk(chunk5k)
+        }
+        let overflowGemini = geminiTurn.appendAnswerChunk("OVERFLOW_IGNORED")
+        check(
+            geminiTurn.currentAnswerAccumulator.count == GeminiLiveClient.TurnState.maxAnswerCharacters
+                && !overflowGemini.didAppend
+                && !geminiTurn.currentAnswerAccumulator.contains("OVERFLOW_IGNORED"),
+            "Gemini answer accumulator must cap at 32,000 chars and ignore overflow chunks"
+        )
+
+        // 2. GeminiLiveClient playback buffer queue cap & chunk byte cap
+        let geminiClient = GeminiLiveClient.makeForTesting()
+        check(
+            geminiClient.tryReservePlaybackBufferSlot(byteCount: GeminiLiveClient.maxPlaybackChunkBytes + 2) == nil,
+            "Gemini playback must reject single PCM chunks above maxPlaybackChunkBytes"
+        )
+        var reservedEpochs: [UInt64] = []
+        for _ in 0..<GeminiLiveClient.maxPendingPlaybackBuffers {
+            guard let epoch = geminiClient.tryReservePlaybackBufferSlot(byteCount: 4800) else {
+                check(false, "Gemini playback must allow up to maxPendingPlaybackBuffers queued slots")
+                return
+            }
+            reservedEpochs.append(epoch)
+        }
+        check(
+            geminiClient.pendingPlaybackBufferCountForTesting == GeminiLiveClient.maxPendingPlaybackBuffers
+                && geminiClient.tryReservePlaybackBufferSlot(byteCount: 4800) == nil,
+            "Gemini playback must drop overflow chunks once 64 buffers are queued"
+        )
+        geminiClient.releasePlaybackBufferSlot(epoch: reservedEpochs[0])
+        check(
+            geminiClient.pendingPlaybackBufferCountForTesting == GeminiLiveClient.maxPendingPlaybackBuffers - 1
+                && geminiClient.tryReservePlaybackBufferSlot(byteCount: 4800) != nil,
+            "Gemini playback slot release frees capacity for the next chunk"
+        )
+        let staleEpoch = reservedEpochs[0]
+        geminiClient.resetPlaybackBufferTracking()
+        check(geminiClient.pendingPlaybackBufferCountForTesting == 0, "Gemini playback reset clears pending count")
+        let freshEpoch = geminiClient.tryReservePlaybackBufferSlot(byteCount: 4800)!
+        geminiClient.releasePlaybackBufferSlot(epoch: staleEpoch)
+        check(
+            geminiClient.pendingPlaybackBufferCountForTesting == 1,
+            "Stale Gemini playback completion handlers from a prior turn must not decrement new turn queue count"
+        )
+        geminiClient.releasePlaybackBufferSlot(epoch: freshEpoch)
+        check(geminiClient.pendingPlaybackBufferCountForTesting == 0, "Fresh Gemini epoch completion decrements count cleanly")
+
+        // 3. GeminiLiveClient goAway bounded reconnect & retiring socket isolation
+        for expectedAttempt in 1...GeminiLiveClient.maxGoAwayReconnects {
+            let action = GeminiLiveClient.evaluateGoAway(
+                currentGoAwayAttempts: expectedAttempt - 1,
+                secondsSinceLastGoAway: 2.0
+            )
+            check(
+                action == .reconnect(attempt: expectedAttempt, backoffSeconds: Double(expectedAttempt) * 1.5),
+                "Rapid goAway attempt \(expectedAttempt) must apply bounded backoff"
+            )
+        }
+        let goAwayExhausted = GeminiLiveClient.evaluateGoAway(
+            currentGoAwayAttempts: GeminiLiveClient.maxGoAwayReconnects,
+            secondsSinceLastGoAway: 2.0
+        )
+        if case .stopReconnectExhausted = goAwayExhausted {
+            // Expected
+        } else {
+            check(false, "Exhausting rapid goAway budget must escalate to permanent failure")
+        }
+        let goAwayWindowReset = GeminiLiveClient.evaluateGoAway(
+            currentGoAwayAttempts: GeminiLiveClient.maxGoAwayReconnects,
+            secondsSinceLastGoAway: GeminiLiveClient.goAwayWindowResetSeconds + 1.0
+        )
+        check(
+            goAwayWindowReset == .reconnect(attempt: 1, backoffSeconds: 1.5),
+            "GoAway budget resets after sustained stable connection window"
+        )
+
+        let ephemeralSession = URLSession(configuration: .ephemeral)
+        defer { ephemeralSession.invalidateAndCancel() }
+        let activeTask = ephemeralSession.webSocketTask(with: URL(string: "wss://example.invalid/active")!)
+        let staleTask = ephemeralSession.webSocketTask(with: URL(string: "wss://example.invalid/stale")!)
+        var scheduledGoAwayReconnects: [(Int, Double)] = []
+        let goAwayClient = GeminiLiveClient.makeForTesting()
+        goAwayClient.onGoAwayScheduleReconnectForTesting = { attempt, backoff in
+            scheduledGoAwayReconnects.append((attempt, backoff))
+        }
+        _ = goAwayClient.configureGoAwayTestState(activeTask: activeTask)
+
+        // Stale socket goAway must be ignored
+        let staleResult = goAwayClient.simulateGoAwayMessageForTesting(from: staleTask)
+        check(
+            !staleResult.socketCleared && !staleResult.isReconnecting && staleResult.goAwayAttempts == 0 && scheduledGoAwayReconnects.isEmpty,
+            "GoAway from a stale WebSocket task must be ignored"
+        )
+
+        // Active socket goAway must disconnect immediately (preventing listenForMessages re-arm) and schedule backoff
+        let activeResult = goAwayClient.simulateGoAwayMessageForTesting(from: activeTask)
+        check(
+            activeResult.socketCleared && activeResult.isReconnecting && activeResult.goAwayAttempts == 1
+                && scheduledGoAwayReconnects.count == 1 && scheduledGoAwayReconnects[0].0 == 1 && scheduledGoAwayReconnects[0].1 == 1.5,
+            "Active socket GoAway must disconnect retiring socket immediately and schedule bounded backoff reconnect"
+        )
+
+        // Rapid goAway past budget must disconnect and stop running permanently
+        let exhaustedTask = ephemeralSession.webSocketTask(with: URL(string: "wss://example.invalid/exhausted")!)
+        let exhaustedClient = GeminiLiveClient.makeForTesting()
+        exhaustedClient.onGoAwayScheduleReconnectForTesting = { _, _ in
+            check(false, "Exhausted GoAway budget must not schedule another reconnect")
+        }
+        _ = exhaustedClient.configureGoAwayTestState(
+            activeTask: exhaustedTask,
+            isReconnecting: false,
+            goAwayAttempts: GeminiLiveClient.maxGoAwayReconnects,
+            lastGoAwayUptime: ProcessInfo.processInfo.systemUptime - 1.0
+        )
+        let exhaustedResult = exhaustedClient.simulateGoAwayMessageForTesting(from: exhaustedTask)
+        check(
+            exhaustedResult.socketCleared && !exhaustedResult.isRunning && !exhaustedResult.isReconnecting,
+            "Rapid GoAway loop past budget must disconnect and escalate to permanent stop"
+        )
+
+        // 4. OpenAILiveClient.TurnState FIFO eviction (<= 40) & character caps
+        var openAITurn = OpenAILiveClient.TurnState()
+        for idx in 0..<100 {
+            _ = openAITurn.onInputTranscriptionCompleted(itemID: "item_\(idx)", transcript: "Question \(idx)")
+            check(
+                openAITurn.pendingTranscriptCount <= OpenAILiveClient.TurnState.maxPendingTranscriptCount,
+                "OpenAI pendingTranscriptByUserItemID must never exceed 40 entries (step \(idx))"
+            )
+        }
+        check(openAITurn.pendingTranscriptCount == 40, "OpenAI pendingTranscriptByUserItemID retains exactly 40 newest entries after 100 inserts")
+        check(openAITurn.pendingTranscript(for: "item_0") == nil && openAITurn.pendingTranscript(for: "item_59") == nil, "FIFO eviction removes oldest 60 transcripts")
+        check(openAITurn.pendingTranscript(for: "item_60") == "Question 60" && openAITurn.pendingTranscript(for: "item_99") == "Question 99", "FIFO eviction retains newest 40 transcripts")
+
+        let longOpenAITranscript = String(repeating: "x", count: 1_200) + "_END_MARKER"
+        let boundedTrans = openAITurn.onInputTranscriptionCompleted(itemID: "item_long", transcript: longOpenAITranscript)
+        check(
+            boundedTrans?.cleanedTranscript.count == OpenAILiveClient.TurnState.maxTranscriptCharacters
+                && boundedTrans?.cleanedTranscript.hasSuffix("_END_MARKER") == true,
+            "OpenAI incoming transcript must be bounded to 800 trailing characters"
+        )
+
+        openAITurn.prepareManualTurn(qaID: UUID(), itemID: "manual_long", question: String(repeating: "M", count: 1_400))
+        check(
+            openAITurn.currentSpokenQuestion.count == OpenAILiveClient.TurnState.maxSpokenQuestionCharacters,
+            "OpenAI spoken question must be capped at 1,000 chars"
+        )
+        openAITurn.onResponseCreated()
+        for _ in 0..<7 {
+            _ = openAITurn.onAnswerDelta(chunk5k)
+        }
+        let overflowOpenAI = openAITurn.onAnswerDelta("OPENAI_OVERFLOW")
+        check(
+            openAITurn.currentAnswerAccumulator.count == OpenAILiveClient.TurnState.maxAnswerCharacters
+                && !overflowOpenAI.didAppend
+                && !openAITurn.currentAnswerAccumulator.contains("OPENAI_OVERFLOW"),
+            "OpenAI answer accumulator must cap at 32,000 chars and ignore overflow deltas"
+        )
+        _ = openAITurn.onResponseDone(fallbackTranscript: nil)
+        let fallbackDone = openAITurn.onResponseDone(fallbackTranscript: String(repeating: "F", count: 40_000))
+        check(
+            fallbackDone.finalAnswer.count == OpenAILiveClient.TurnState.maxAnswerCharacters,
+            "OpenAI fallback response transcript must also cap at 32,000 chars"
+        )
+
+        // 5. OpenAILiveClient playback buffer queue cap & chunk byte cap
+        let openAIClient = OpenAILiveClient.makeForTesting()
+        check(
+            openAIClient.tryReservePlaybackBufferSlot(byteCount: OpenAILiveClient.maxPlaybackChunkBytes + 2) == nil,
+            "OpenAI playback must reject single PCM chunks above maxPlaybackChunkBytes"
+        )
+        var openAIEpochs: [UInt64] = []
+        for _ in 0..<OpenAILiveClient.maxPendingPlaybackBuffers {
+            guard let epoch = openAIClient.tryReservePlaybackBufferSlot(byteCount: 4800) else {
+                check(false, "OpenAI playback must allow up to 64 queued buffers")
+                return
+            }
+            openAIEpochs.append(epoch)
+        }
+        check(
+            openAIClient.pendingPlaybackBufferCountForTesting == OpenAILiveClient.maxPendingPlaybackBuffers
+                && openAIClient.tryReservePlaybackBufferSlot(byteCount: 4800) == nil,
+            "OpenAI playback must drop overflow chunks once 64 buffers are queued"
+        )
+        openAIClient.resetPlaybackBufferTracking()
+        check(openAIClient.pendingPlaybackBufferCountForTesting == 0, "OpenAI playback reset clears pending count")
+        let nextOpenAIEpoch = openAIClient.tryReservePlaybackBufferSlot(byteCount: 4800)!
+        openAIClient.releasePlaybackBufferSlot(epoch: openAIEpochs[0])
+        check(
+            openAIClient.pendingPlaybackBufferCountForTesting == 1,
+            "Stale OpenAI playback completion handlers must not decrement a new turn's pending count"
+        )
+        openAIClient.releasePlaybackBufferSlot(epoch: nextOpenAIEpoch)
+        check(openAIClient.pendingPlaybackBufferCountForTesting == 0, "Fresh OpenAI epoch completion decrements count cleanly")
+
+        print("   ✅ Gemini/OpenAI memory caps, playback queue caps, FIFO eviction, and GoAway budget verified")
     }
 
     // MARK: - 7. Test Live Realtime WebSocket Handshake (Opt-In Only)
