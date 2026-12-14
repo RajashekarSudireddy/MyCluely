@@ -9,6 +9,8 @@ public final class AudioManager: SystemAudioCaptureDelegate, MicrophoneCaptureDe
     private static let levelHoldDuration: TimeInterval = 0.05
     private static let levelDecayWindow: Float = 0.25
     private static let maxBufferedSystemFrames = 4800 // 300ms @ 16kHz
+    private static let uiMeterMinPublishInterval: TimeInterval = 0.045 // ~22 Hz max MainActor updates
+    private static let uiMeterMinDelta: Float = 0.015
 
     private struct FloatRingBuffer {
         private var storage: [Float]
@@ -86,6 +88,8 @@ public final class AudioManager: SystemAudioCaptureDelegate, MicrophoneCaptureDe
     private var systemLevelUptime: TimeInterval = 0
     private var drainCheckScheduled = false
     private var decayTickScheduled = false
+    private var lastPublishedAppStateLevel: Float = -1
+    private var lastPublishedAppStateUptime: TimeInterval = 0
     private var _onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
     private var _onCaptureFailure: ((Error) -> Void)?
     private var _onAudioLevelChange: ((Float) -> Void)?
@@ -515,10 +519,27 @@ public final class AudioManager: SystemAudioCaptureDelegate, MicrophoneCaptureDe
         systemLevelUptime = 0
         drainCheckScheduled = false
         decayTickScheduled = false
+        lastPublishedAppStateLevel = -1
+        lastPublishedAppStateUptime = 0
     }
 
     private func publishAudioLevelToAppState(expectedGeneration: UInt64) {
         guard updatesSharedAppState else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldDispatch: Bool = withLock {
+            guard captureGeneration == expectedGeneration, isCapturing, !_isPaused else { return false }
+            let level = currentEffectiveLevelLocked(now: now)
+            let elapsed = now - lastPublishedAppStateUptime
+            let isZeroTransition = (level == 0 && lastPublishedAppStateLevel > 0) || (level > 0 && lastPublishedAppStateLevel <= 0)
+            guard isZeroTransition
+                || (elapsed >= Self.uiMeterMinPublishInterval && abs(level - lastPublishedAppStateLevel) >= Self.uiMeterMinDelta) else {
+                return false
+            }
+            lastPublishedAppStateLevel = level
+            lastPublishedAppStateUptime = now
+            return true
+        }
+        guard shouldDispatch else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             if let level = self.activeAudioLevelForGeneration(expectedGeneration) {

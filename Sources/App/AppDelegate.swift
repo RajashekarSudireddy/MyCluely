@@ -53,6 +53,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             GeminiLiveClient.shared.shouldSpeakAnswers = spoken
             OpenAILiveClient.shared.shouldSpeakAnswers = spoken
         }
+        state.onManualQuestionRequested = { [weak self] prompt in
+            self?.handleManualQuestion(prompt)
+        }
         session.$phase.sink { [weak self] _ in
             DispatchQueue.main.async { self?.updateStatusMenu() }
         }.store(in: &subscriptions)
@@ -87,6 +90,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         session.beginShutdown()
         Task { @MainActor in
             await session.waitUntilSettled()
+            await AuthManager.shared.waitForPendingCloudSync(timeoutSeconds: 2.5)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -166,6 +170,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         start.target = self
         let stop = sessionMenu.addItem(withTitle: "Stop Listening", action: #selector(stopListening), keyEquivalent: "")
         stop.target = self
+        sessionMenu.addItem(NSMenuItem.separator())
+        let copyAnswer = sessionMenu.addItem(withTitle: "Copy Latest Answer", action: #selector(copyLatestAnswer), keyEquivalent: "c")
+        copyAnswer.keyEquivalentModifierMask = [.command, .shift]
+        copyAnswer.target = self
         sessionItem.submenu = sessionMenu
         mainMenu.insertItem(sessionItem, at: 3)
 
@@ -200,6 +208,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
         if menuItem.action == #selector(stopListening) {
             return session.phase != .stopped && session.phase != .stopping
+        }
+        if menuItem.action == #selector(copyLatestAnswer) {
+            return AuthManager.shared.isAuthenticated && !(AppState.shared.activeQA?.answer.isEmpty ?? true)
         }
         if menuItem.action == #selector(closeKeyWindow) {
             return (NSApp.keyWindow is FloatingHUDWindow) || (NSApp.keyWindow?.styleMask.contains(.closable) == true)
@@ -326,8 +337,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
     
     @objc private func handleSignOut() {
-        AppState.shared.signOut()
-        showUnlockHUD()
+        Task { @MainActor [weak self] in
+            await AppState.shared.signOutAsync()
+            self?.showUnlockHUD()
+        }
     }
     
     @objc private func togglePauseHearing() {
@@ -376,6 +389,67 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     @objc private func stopListening() {
         session.stop()
         updateStatusMenu()
+    }
+
+    @objc private func copyLatestAnswer() {
+        guard let answer = AppState.shared.activeQA?.answer, !answer.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(answer, forType: .string)
+    }
+
+    private func handleManualQuestion(_ prompt: String) {
+        let state = AppState.shared
+        guard state.isAuthenticated else { return }
+        if !session.allowsManualAnswerGeneration {
+            // Cloud Live owns the turn while connected: route typed follow-up directly over WebSocket.
+            if session.phase == .listening || session.phase == .paused {
+                let qaID = UUID()
+                let sent: Bool
+                let modelLabel: String
+                switch state.aiProvider {
+                case .gemini:
+                    sent = GeminiLiveClient.shared.sendTextPrompt(prompt, qaID: qaID)
+                    modelLabel = GeminiLiveClient.displayLabel(for: state.geminiLiveModel)
+                case .openAI:
+                    sent = OpenAILiveClient.shared.sendTextPrompt(prompt, qaID: qaID)
+                    modelLabel = state.openAIModelName == "gpt-live-1.1" ? "OpenAI GPT Live 1.1" : state.openAIModelName
+                case .openRouter:
+                    sent = false
+                    modelLabel = state.openRouterModelName
+                }
+                if sent {
+                    if state.activeQA != nil {
+                        state.dismissActiveQA()
+                    }
+                    state.activeQA = QAItem(
+                        id: qaID,
+                        question: prompt,
+                        answer: "",
+                        status: .generating,
+                        providerLabel: modelLabel,
+                        sourceLabel: "Manual Ask"
+                    )
+                    return
+                }
+                state.permissionMessage = "Cloud Live is still connecting. Wait a moment or pause/stop to ask via REST."
+            }
+            return
+        }
+        if state.activeQA != nil {
+            state.dismissActiveQA()
+        }
+        let providerLabel: String = state.usesOpenRouterAnswers
+            ? AnswerService.providerDisplayLabel(for: state.openRouterModelName, backend: .openRouter)
+            : AnswerService.providerDisplayLabel(for: state.modelName, backend: .gemini)
+        let item = QAItem(
+            question: prompt,
+            answer: "",
+            status: .generating,
+            providerLabel: providerLabel,
+            sourceLabel: "Manual Ask"
+        )
+        state.activeQA = item
+        AnswerService.shared.generateAnswer(for: item)
     }
     
     @objc private func openSettings() {
@@ -461,6 +535,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 if let self, now - self.lastGlobalHUDHotKeyUptime >= 0.15 {
                     self.toggleHUD()
                 }
+                return nil
+            }
+            // Cmd + Shift + C: Copy latest active AI answer to clipboard
+            if modifiers == [.command, .shift] && key == "c",
+               let answer = AppState.shared.activeQA?.answer, !answer.isEmpty {
+                self?.copyLatestAnswer()
                 return nil
             }
             // Cmd + M: Hide a HUD; standard windows use their native menu command.

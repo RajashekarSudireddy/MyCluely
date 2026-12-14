@@ -5,6 +5,31 @@ enum AnswerBackend: Sendable, Equatable {
     case openRouter
 }
 
+public enum APIKeyVerificationProvider: Sendable, Equatable {
+    case gemini
+    case openAI
+    case openRouter
+}
+
+public enum APIKeyVerificationResult: Sendable, Equatable {
+    case valid(String)
+    case invalidKey(String)
+    case rateLimited(String)
+    case failed(String)
+
+    public var isValid: Bool {
+        if case .valid = self { return true }
+        return false
+    }
+
+    public var message: String {
+        switch self {
+        case .valid(let msg), .invalidKey(let msg), .rateLimited(let msg), .failed(let msg):
+            return msg
+        }
+    }
+}
+
 enum AnswerServiceError: LocalizedError, Equatable {
     case authenticationFailed(statusCode: Int)
     case rateLimited
@@ -46,7 +71,7 @@ public final class AnswerService {
         - Answer every technical, comparison, release, or list question directly with concrete facts: specific model names, version numbers, dates, metrics, commands, and key differences.
         - Use Google Search or web search grounding automatically when available. Never reply with a vague or generic summary.
         - For lists, recent releases, or multi-part questions, use compact bullet points (1 concise line per item, up to 150 words). For simple factual questions, answer in 1 to 2 direct sentences.
-        - Reference model families include: Gemini (gemini-3.8-live, gemini-3.8-live-extended-thinking, gemini-3.8-pro, gemini-3.8-flash, gemini-3.8-flash-lite, Gemini 2.5 Pro/Flash), OpenAI (gpt-4.1, gpt-4.1-mini, gpt-4.1-nano, o3, o4-mini, GPT-4o, gpt-live-1.1, gpt-realtime-2.1), Anthropic (Claude Sonnet 4, Claude Opus 4, Claude 3.7 Sonnet, Claude 3.5 Haiku), DeepSeek (DeepSeek-R1, DeepSeek-V3), Meta/Qwen (Llama 4 Maverick, Llama 4 Scout, Qwen3), and xAI (Grok 3).
+        - Reference model families include: Gemini (gemini-4-live, gemini-3.8-live, gemini-3.8-live-extended-thinking, gemini-3.8-pro, gemini-3.8-flash, gemini-3.8-flash-lite, Gemini 2.5 Pro/Flash), OpenAI (gpt-4.1, gpt-4.1-mini, gpt-4.1-nano, o3, o4-mini, GPT-4o, gpt-live-1.1, gpt-realtime-2.1), Anthropic (Claude Sonnet 4, Claude Opus 4, Claude 3.7 Sonnet, Claude 3.5 Haiku), DeepSeek (DeepSeek-R1, DeepSeek-V3), Meta/Qwen (Llama 4 Maverick, Llama 4 Scout, Qwen3), and xAI (Grok 3).
         - Output only the answer with no greetings, disclaimers, or preamble.
         """
     }
@@ -163,11 +188,14 @@ public final class AnswerService {
                 return
             }
 
+            let modelsToTry = self.buildModelOrder(preferredModel: preferredModel, backend: backend)
+
             var pending = item
             pending.status = .generating
+            if let primaryModel = modelsToTry.first {
+                pending.providerLabel = Self.providerDisplayLabel(for: primaryModel, backend: backend)
+            }
             onUpdate(pending)
-
-            let modelsToTry = self.buildModelOrder(preferredModel: preferredModel, backend: backend)
 
             var capturedErrorMessage: String?
             for model in modelsToTry {
@@ -187,6 +215,7 @@ public final class AnswerService {
                     var updated = item
                     updated.answer = answer
                     updated.status = .completed
+                    updated.providerLabel = Self.providerDisplayLabel(for: model, backend: backend)
                     onUpdate(updated)
                     return
                 } catch {
@@ -219,9 +248,96 @@ public final class AnswerService {
             var updated = item
             updated.answer = "Unable to fetch answer: \(message)"
             updated.status = .error(message)
+            if let primaryModel = modelsToTry.first {
+                updated.providerLabel = Self.providerDisplayLabel(for: primaryModel, backend: backend)
+            }
             onUpdate(updated)
         }
         requests[requestID] = task
+    }
+
+    nonisolated static func providerDisplayLabel(for model: String, backend: AnswerBackend) -> String {
+        switch backend {
+        case .gemini:
+            switch model {
+            case "gemini-3.8-flash": return "Gemini 3.8 Flash"
+            case "gemini-3.8-flash-lite": return "Gemini 3.8 Flash-Lite"
+            case "gemini-3.8-pro": return "Gemini 3.8 Pro"
+            default: return model
+            }
+        case .openRouter:
+            return model.isEmpty ? "OpenRouter" : "OpenRouter · \(model)"
+        }
+    }
+
+    nonisolated static func makeVerificationRequest(
+        apiKey: String,
+        provider: APIKeyVerificationProvider
+    ) -> URLRequest? {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        switch provider {
+        case .gemini:
+            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1") else { return nil }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 12.0
+            request.setValue(trimmed, forHTTPHeaderField: "x-goog-api-key")
+            return request
+        case .openAI:
+            guard let url = URL(string: "https://api.openai.com/v1/models") else { return nil }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 12.0
+            request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+            return request
+        case .openRouter:
+            guard let url = URL(string: "https://openrouter.ai/api/v1/auth/key") else { return nil }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 12.0
+            request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+            request.setValue("https://mycluely.app", forHTTPHeaderField: "HTTP-Referer")
+            request.setValue("MyCluely", forHTTPHeaderField: "X-Title")
+            return request
+        }
+    }
+
+    public func verifyAPIKey(
+        _ apiKey: String,
+        provider: APIKeyVerificationProvider
+    ) async -> APIKeyVerificationResult {
+        guard let request = Self.makeVerificationRequest(apiKey: apiKey, provider: provider) else {
+            return .invalidKey("Enter an API key before testing.")
+        }
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return .failed("Received an unexpected response from provider.")
+            }
+            switch http.statusCode {
+            case 200...299:
+                return .valid("API key verified with provider.")
+            case 401, 403:
+                return .invalidKey("Provider rejected this key (HTTP \(http.statusCode)).")
+            case 400:
+                let body = String(data: data, encoding: .utf8)?.lowercased() ?? ""
+                if body.contains("api_key_invalid") || body.contains("api key not valid") {
+                    return .invalidKey("Provider rejected this key (HTTP 400).")
+                }
+                return .failed("Verification returned HTTP 400.")
+            case 402, 429:
+                return .rateLimited("Key reached quota or credit limit (HTTP \(http.statusCode)).")
+            default:
+                return .failed("Provider returned HTTP \(http.statusCode).")
+            }
+        } catch is CancellationError {
+            return .failed("Verification cancelled.")
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return .failed("Verification cancelled.")
+        } catch {
+            return .failed("Network error while contacting provider.")
+        }
     }
 
     private func buildModelOrder(preferredModel: String, backend: AnswerBackend) -> [String] {

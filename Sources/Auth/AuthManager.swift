@@ -2,6 +2,13 @@ import Foundation
 import SwiftUI
 import Combine
 
+public enum CloudSyncState: Equatable, Sendable {
+    case idle
+    case syncing
+    case synced(Date)
+    case failed(String)
+}
+
 @MainActor
 public final class AuthManager: ObservableObject {
     public static let shared = AuthManager()
@@ -12,6 +19,7 @@ public final class AuthManager: ObservableObject {
     @Published public var errorMessage: String? = nil
     @Published public var showGoogleSheet: Bool = false
     @Published public private(set) var firebaseSession: FirebaseAuthSession?
+    @Published public private(set) var cloudSyncState: CloudSyncState = .idle
 
     public var onAuthStateChanged: ((Bool) -> Void)?
 
@@ -466,7 +474,14 @@ public final class AuthManager: ObservableObject {
             lastLoginAt: now
         )
 
-        let syncedSettings = existingDoc?.settings ?? (updatesAppState ? targetAppState.currentSyncedSettings() : nil)
+        let syncedSettings: SyncedUserSettings
+        if let remoteSettings = existingDoc?.settings {
+            syncedSettings = remoteSettings
+        } else if localAccountOverride != nil, updatesAppState {
+            syncedSettings = targetAppState.savedSyncedSettings(forEmail: session.email)
+        } else {
+            syncedSettings = .defaults
+        }
         let encryptedCreds = try EncryptedCloudCredentials.encrypt(
             geminiApiKey: inMemoryAccount.geminiApiKey,
             openaiApiKey: inMemoryAccount.openaiApiKey,
@@ -496,10 +511,11 @@ public final class AuthManager: ObservableObject {
 
         self.lastKnownCreatedAt = createdAt
         self.lastKnownSettings = syncedSettings
+        self.cloudSyncState = .synced(now)
         finalizeLocalAuthentication(with: inMemoryAccount, firebaseSession: session)
 
-        if updatesAppState, let cloudSettings = existingDoc?.settings {
-            targetAppState.applySyncedSettings(cloudSettings)
+        if updatesAppState {
+            targetAppState.applySyncedSettings(syncedSettings)
         }
     }
 
@@ -576,9 +592,31 @@ public final class AuthManager: ObservableObject {
                         objectWillChange.send()
                     }
                 }
+                self.cloudSyncState = .synced(Date())
             }
         } catch {
-            // Keep locally cached session usable when offline during launch hydration.
+            if self.sessionID == capturedSessionID, self.isAuthenticated {
+                self.cloudSyncState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    public func retryCloudSync() async {
+        await syncCloudState(settings: nil)
+    }
+
+    public func waitForPendingCloudSync(timeoutSeconds: Double = 2.5) async {
+        guard let pending = cloudSyncTask else { return }
+        let clampedTimeout = max(0.1, timeoutSeconds)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await pending.value
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(clampedTimeout * 1_000_000_000))
+            }
+            await group.next()
+            group.cancelAll()
         }
     }
 
@@ -610,6 +648,7 @@ public final class AuthManager: ObservableObject {
             return
         }
         let capturedSessionID = self.sessionID
+        cloudSyncState = .syncing
         do {
             let activeSession = try await validFirebaseSession(currentSession, using: backend)
             guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
@@ -641,10 +680,15 @@ public final class AuthManager: ObservableObject {
                 lastLoginAt: user.lastLoginAt
             )
             try await backend.upsertUserDocument(document, idToken: activeSession.idToken)
+            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
             self.lastKnownCreatedAt = createdAt
             self.lastKnownSettings = effectiveSettings
+            self.cloudSyncState = .synced(now)
+        } catch is CancellationError {
+            // Superseded by a newer sync task.
         } catch {
-            // Secrets are persisted exclusively in Firebase Firestore; local session cache stores metadata only.
+            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+            self.cloudSyncState = .failed(error.localizedDescription)
         }
     }
 
@@ -712,12 +756,28 @@ public final class AuthManager: ObservableObject {
 
     // MARK: - Sign Out & Account Deletion
 
+    public func signOutAsync() async {
+        if firebaseBackend != nil, firebaseSession != nil, isAuthenticated, cloudSyncTask != nil {
+            let pendingSettings = lastKnownSettings
+            cloudSyncTask?.cancel()
+            cloudSyncTask = nil
+            let flushTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.performCloudSync(settings: pendingSettings)
+            }
+            cloudSyncTask = flushTask
+            await waitForPendingCloudSync(timeoutSeconds: 2.5)
+        }
+        signOut()
+    }
+
     public func signOut() {
         cloudSyncTask?.cancel()
         cloudSyncTask = nil
         lastKnownCreatedAt = nil
         lastKnownSettings = nil
         firebaseSession = nil
+        cloudSyncState = .idle
         do { try storage.clearActiveSession() }
         catch { self.errorMessage = CredentialStorageError.unavailable.localizedDescription }
         self.sessionID = UUID()
@@ -745,6 +805,9 @@ public final class AuthManager: ObservableObject {
             self.errorMessage = CredentialStorageError.unavailable.localizedDescription
             throw error
         }
+        if updatesAppState {
+            targetAppState.clearScopedPreferences(forEmail: email)
+        }
         signOut()
     }
 
@@ -767,6 +830,9 @@ public final class AuthManager: ObservableObject {
         } catch {
             self.errorMessage = CredentialStorageError.unavailable.localizedDescription
             throw error
+        }
+        if updatesAppState {
+            targetAppState.clearScopedPreferences(forEmail: email)
         }
         signOut()
     }

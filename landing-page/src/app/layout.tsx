@@ -1,47 +1,28 @@
 import type { Metadata, Viewport } from "next";
-import localFont from "next/font/local";
 import "./globals.css";
 
-const inter = localFont({
-  src: "./fonts/Inter-Variable.woff2",
-  variable: "--font-inter",
-  weight: "100 900",
-  display: "swap",
-});
-
-const robotoMono = localFont({
-  src: "./fonts/RobotoMono-Variable.woff2",
-  variable: "--font-roboto-mono",
-  weight: "100 700",
-  display: "swap",
-});
-
 export const metadata: Metadata = {
-  title: "MyCluely — Native macOS 14+ AI Speech Workspace & Floating HUD",
+  metadataBase: new URL("https://mycluely.app"),
+  title: "MyCluely — macOS AI speech workspace for live calls",
   description:
-    "Compact Swift 6 macOS workspace and optional non-activating Floating HUD (~4.4 MB signed bundle) for real-time audio capture and streaming Q&A via Gemini 3.8 Live, OpenAI Live, and on-device Apple Speech.",
-  keywords: [
-    "MyCluely",
-    "macOS 14",
-    "Swift 6",
-    "ScreenCaptureKit",
-    "Gemini 3.8 Live",
-    "OpenAI Live",
-    "gpt-live-1.1",
-    "SFSpeechRecognizer",
-    "floating HUD",
-    "real-time speech assistant",
-  ],
+    "Signed ~4.4 MB Swift 6 macOS 14+ AI speech workspace and optional Floating HUD for live calls using Gemini 4 Live, OpenAI Live, OpenRouter, and Apple Speech.",
   openGraph: {
-    title: "MyCluely — Native macOS 14+ AI Speech Workspace & Floating HUD",
+    title: "MyCluely — macOS AI speech workspace for live calls",
     description:
-      "Resizable macOS main workspace, dedicated Settings window, and optional Floating HUD powered by Gemini 3.8 Live, OpenAI Live, and on-device Apple Speech.",
+      "Capture mic and ScreenCaptureKit audio at 16 kHz, detect live questions, and stream answers via your own Gemini, OpenAI, or OpenRouter keys.",
     type: "website",
+    images: ["share.jpg"],
+  },
+  twitter: {
+    card: "summary_large_image",
+  },
+  icons: {
+    icon: [{ url: "favicon.svg", type: "image/svg+xml" }],
   },
 };
 
 export const viewport: Viewport = {
-  themeColor: "#020202",
+  themeColor: "#0f1f10",
 };
 
 export default function RootLayout({
@@ -50,12 +31,15 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
-      <body
-        className={`${inter.variable} ${robotoMono.variable} font-sans antialiased`}
-      >
-        {children}
-      </body>
+    <html
+      lang="en"
+      data-type="software"
+      data-radius="sharp"
+      data-ground="sky"
+      data-buttons="tonal"
+      data-motion=""
+    >
+      <body>{children}</body>
     </html>
   );
 }

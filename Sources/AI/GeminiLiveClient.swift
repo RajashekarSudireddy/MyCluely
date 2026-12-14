@@ -5,11 +5,14 @@ import AppKit
 public final class GeminiLiveClient: @unchecked Sendable {
     public static let shared = GeminiLiveClient()
 
+    public static let defaultModel = "gemini-4-live"
+    public static let fallbackModel = "gemini-3.8-live"
     static let maxReconnectAttempts = 3
 
     enum FailureAction: Equatable {
         case retryWithoutThinkingConfig
         case retryWithoutGoogleSearch
+        case fallbackModel(String)
         case stopAuthFailure(String)
         case stopInvalidRequest(String)
         case reconnect(attempt: Int, backoffSeconds: Double)
@@ -104,6 +107,13 @@ public final class GeminiLiveClient: @unchecked Sendable {
             return qaID
         }
 
+        mutating func prepareManualTurn(qaID: UUID, question: String) {
+            reset()
+            currentInputTranscriptAccumulator = question
+            currentSpokenQuestion = question
+            currentQAId = qaID
+        }
+
         mutating func reset() {
             currentInputTranscriptAccumulator = ""
             currentSpokenQuestion = ""
@@ -119,13 +129,18 @@ public final class GeminiLiveClient: @unchecked Sendable {
     private var session: URLSession?
 
     private var ownerSessionID: UUID?
+    private var configuredAPIKey: String?
+    private var configuredModel: String?
+    private var configuredSourceLabel: String = AudioSourceType.microphone.rawValue
     private var isRunning: Bool = false
     private var isSetupComplete: Bool = false
     private var isReconnecting: Bool = false
     private var reconnectAttempts: Int = 0
-    private var currentModel: String = "gemini-3.8-live"
+    private var currentModel: String = GeminiLiveClient.defaultModel
+    private var didFallbackToPreviousModel: Bool = false
     private var omitThinkingConfigForStandardModel: Bool = false
     private var omitGoogleSearchForCurrentModel: Bool = false
+    private var hasOutputTranscriptionInTurn: Bool = false
 
     // Accumulation buffer for 16kHz 16-bit PCM audio (chunked every ~100ms = 3200 bytes)
     private var pendingAudioData = Data()
@@ -135,9 +150,33 @@ public final class GeminiLiveClient: @unchecked Sendable {
     private var turnState = TurnState()
     private var wasPaused: Bool = false
 
-    // Audio playback for optional spoken output
+    // Audio playback & callback synchronization
     private let lock = NSLock()
     private var _shouldSpeakAnswers: Bool = false
+    private var _isReadyForInput: Bool = false
+    private var _onPermanentFailure: ((Error) -> Void)?
+    public var isReadyForInput: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isReadyForInput
+    }
+    private func setReadyForInput(_ ready: Bool) {
+        lock.lock()
+        _isReadyForInput = ready
+        lock.unlock()
+    }
+    public var onPermanentFailure: ((Error) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onPermanentFailure
+        }
+        set {
+            lock.lock()
+            _onPermanentFailure = newValue
+            lock.unlock()
+        }
+    }
     public var shouldSpeakAnswers: Bool {
         get {
             lock.lock()
@@ -173,21 +212,44 @@ public final class GeminiLiveClient: @unchecked Sendable {
 
     public func start() {
         guard let runID = lifecycle.begin() else { return }
-        queue.async { [weak self] in
-            self?.start(runID: runID)
+        Task { @MainActor [weak self] in
+            guard let self, self.lifecycle.isActive(runID) else { return }
+            let owner = AuthManager.shared.isAuthenticated ? AuthManager.shared.sessionID : nil
+            let apiKey = AppState.shared.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let model = AppState.shared.geminiLiveModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceLabel = AppState.shared.audioSource.rawValue
+            self.queue.async { [weak self] in
+                self?.start(runID: runID, owner: owner, apiKey: apiKey, model: model, sourceLabel: sourceLabel)
+            }
         }
     }
 
-    private func start(runID: UUID) {
+    public func start(configuration: ListeningSessionConfiguration, ownerSessionID: UUID) {
+        guard let runID = lifecycle.begin() else { return }
+        let apiKey = configuration.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = configuration.geminiLiveModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceLabel = configuration.audioSource.rawValue
+        queue.async { [weak self] in
+            self?.start(runID: runID, owner: ownerSessionID, apiKey: apiKey, model: model, sourceLabel: sourceLabel)
+        }
+    }
+
+    private func start(runID: UUID, owner: UUID?, apiKey: String, model: String, sourceLabel: String) {
         guard lifecycle.isActive(runID) else { return }
         disconnectWebSocket()
         pendingAudioData.removeAll()
         turnState.reset()
+        hasOutputTranscriptionInTurn = false
         wasPaused = false
+        didFallbackToPreviousModel = false
         omitThinkingConfigForStandardModel = false
         omitGoogleSearchForCurrentModel = false
         shutdownAudioPlayback()
         self.runID = runID
+        self.ownerSessionID = owner
+        self.configuredAPIKey = apiKey
+        self.configuredModel = model
+        self.configuredSourceLabel = sourceLabel
         isRunning = true
         isReconnecting = false
         reconnectAttempts = 0
@@ -207,8 +269,12 @@ public final class GeminiLiveClient: @unchecked Sendable {
         isRunning = false
         isSetupComplete = false
         isReconnecting = false
+        didFallbackToPreviousModel = false
         omitThinkingConfigForStandardModel = false
         omitGoogleSearchForCurrentModel = false
+        hasOutputTranscriptionInTurn = false
+        configuredAPIKey = nil
+        configuredModel = nil
         disconnectWebSocket()
         pendingAudioData.removeAll()
         turnState.reset()
@@ -222,6 +288,30 @@ public final class GeminiLiveClient: @unchecked Sendable {
                 AppState.shared.liveStreamingStatus = "Inactive"
             }
         }
+    }
+
+    @discardableResult
+    public func sendTextPrompt(_ text: String, qaID: UUID = UUID()) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let activeRunID = lifecycle.activeToken, isReadyForInput else { return false }
+        queue.async { [weak self] in
+            guard let self, self.isRunning, self.isSetupComplete,
+                  self.runID == activeRunID, self.lifecycle.isActive(activeRunID),
+                  let task = self.webSocketTask else { return }
+            self.stopAudioPlayback()
+            self.hasOutputTranscriptionInTurn = false
+            self.turnState.prepareManualTurn(qaID: qaID, question: trimmed)
+            let payload = Self.makeClientTextTurnPayload(text: trimmed)
+            guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []),
+                  let jsonString = String(data: jsonData, encoding: .utf8) else { return }
+            task.send(.string(jsonString)) { [weak self] error in
+                if let error {
+                    print("[GeminiLiveClient] Text prompt send error (details omitted)")
+                    self?.handleSendFailure(for: task, runID: activeRunID, error: error)
+                }
+            }
+        }
+        return true
     }
 
     public func setPaused(_ paused: Bool) {
@@ -325,60 +415,38 @@ public final class GeminiLiveClient: @unchecked Sendable {
     private func connectWebSocket() {
         guard let runID, lifecycle.isActive(runID), isRunning else { return }
         disconnectWebSocket()
-        let owner: UUID?
-        if Thread.isMainThread {
-            owner = MainActor.assumeIsolated {
-                AuthManager.shared.isAuthenticated ? AuthManager.shared.sessionID : nil
-            }
-        } else {
-            owner = DispatchQueue.main.sync { () -> UUID? in
-                guard AuthManager.shared.isAuthenticated else { return nil }
-                return AuthManager.shared.sessionID
-            }
-        }
-        guard lifecycle.isActive(runID) else { return }
-        guard let owner = owner else {
+        guard ownerSessionID != nil else {
             isRunning = false
             lifecycle.invalidate(ifCurrent: runID)
             return
         }
-        ownerSessionID = owner
 
-        let apiKey: String
-        if Thread.isMainThread {
-            apiKey = MainActor.assumeIsolated {
-                AppState.shared.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        } else {
-            apiKey = DispatchQueue.main.sync {
-                AppState.shared.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
+        let apiKey = (configuredAPIKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if apiKey.isEmpty {
             let stoppedEpoch = lifecycle.invalidate(ifCurrent: runID)
             isRunning = false
+            let message = "Enter your Google Gemini API key to enable 24/7 Live Cloud Streaming."
+            let failureCallback = self.onPermanentFailure
             Task { @MainActor [owner = self.ownerSessionID] in
                 guard let stoppedEpoch, self.lifecycle.isCurrent(stoppedEpoch),
                       AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == owner,
                       AppState.shared.aiProvider == .gemini else { return }
                 AppState.shared.liveStreamingStatus = "API Key Required"
-                AppState.shared.permissionMessage = "Enter your Google Gemini API key to enable 24/7 Live Cloud Streaming."
+                AppState.shared.permissionMessage = message
+                failureCallback?(NSError(domain: "MyCluely.GeminiLive", code: 401, userInfo: [NSLocalizedDescriptionKey: message]))
             }
             return
         }
 
-        var model = "gemini-3.8-live"
-        if Thread.isMainThread {
-            model = MainActor.assumeIsolated {
-                AppState.shared.geminiLiveModel.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+        let model: String
+        if didFallbackToPreviousModel {
+            model = self.currentModel
         } else {
-            model = DispatchQueue.main.sync {
-                AppState.shared.geminiLiveModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            var resolved = (configuredModel ?? Self.defaultModel).trimmingCharacters(in: .whitespacesAndNewlines)
+            if resolved.isEmpty || resolved.contains("3.1") || resolved.contains("2.0") {
+                resolved = Self.defaultModel
             }
-        }
-        if model.isEmpty || model.contains("3.1") || model.contains("2.0") {
-            model = "gemini-3.8-live"
+            model = resolved
         }
         if model != self.currentModel {
             self.omitThinkingConfigForStandardModel = false
@@ -419,6 +487,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
 
     private func disconnectWebSocket() {
         isSetupComplete = false
+        setReadyForInput(false)
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
         session?.invalidateAndCancel()
@@ -445,7 +514,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
             ]
         ]
 
-        // Configure thinking budget for Gemini 3.8 Live: 2048 on Thinking tier, 0 on standard Live when supported
+        // Configure thinking budget for Gemini Live: 2048 on Thinking tier, 0 on standard Live when supported
         if model.contains("extended-thinking") || model.contains("thinking") {
             generationConfig["thinkingConfig"] = [
                 "thinkingBudget": 2048
@@ -481,6 +550,22 @@ public final class GeminiLiveClient: @unchecked Sendable {
         ]
     }
 
+    static func makeClientTextTurnPayload(text: String) -> [String: Any] {
+        [
+            "clientContent": [
+                "turns": [
+                    [
+                        "role": "user",
+                        "parts": [
+                            ["text": text]
+                        ]
+                    ]
+                ],
+                "turnComplete": true
+            ]
+        ]
+    }
+
     private func sendSetupMessage() {
         let model = self.currentModel
         let formattedModel = model.hasPrefix("models/") ? model : "models/\(model)"
@@ -490,9 +575,10 @@ public final class GeminiLiveClient: @unchecked Sendable {
             includeGoogleSearch: !omitGoogleSearchForCurrentModel
         )
 
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: setupPayload, options: []) else { return }
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: setupPayload, options: []),
+              let jsonString = String(data: jsonData, encoding: .utf8) else { return }
         guard let task = webSocketTask, let runID, lifecycle.isActive(runID) else { return }
-        task.send(.data(jsonData)) { [weak self] error in
+        task.send(.string(jsonString)) { [weak self] error in
             if let error {
                 print("[GeminiLiveClient] Setup send error (details omitted)")
                 self?.handleSendFailure(for: task, runID: runID, error: error)
@@ -513,9 +599,10 @@ public final class GeminiLiveClient: @unchecked Sendable {
             ]
         ]
 
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: audioMessage) else { return }
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: audioMessage),
+              let jsonString = String(data: jsonData, encoding: .utf8) else { return }
         guard let task = webSocketTask, let runID, lifecycle.isActive(runID) else { return }
-        task.send(.data(jsonData)) { [weak self] error in
+        task.send(.string(jsonString)) { [weak self] error in
             if let error {
                 print("[GeminiLiveClient] Audio chunk send error (details omitted)")
                 self?.handleSendFailure(for: task, runID: runID, error: error)
@@ -529,9 +616,10 @@ public final class GeminiLiveClient: @unchecked Sendable {
                 "audioStreamEnd": true
             ]
         ]
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: endMessage) else { return }
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: endMessage),
+              let jsonString = String(data: jsonData, encoding: .utf8) else { return }
         guard let task = webSocketTask, let runID, lifecycle.isActive(runID) else { return }
-        task.send(.data(jsonData)) { _ in }
+        task.send(.string(jsonString)) { _ in }
     }
 
     private func handleSendFailure(for task: URLSessionWebSocketTask, runID: UUID, error: Error) {
@@ -593,6 +681,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
         if json["setupComplete"] != nil {
             print("[GeminiLiveClient] Setup Complete received! Live session active.")
             isSetupComplete = true
+            setReadyForInput(true)
             reconnectAttempts = 0
             if !wasPaused {
                 flushPendingAudio()
@@ -616,6 +705,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
             if let interrupted = serverContent["interrupted"] as? Bool, interrupted {
                 print("[GeminiLiveClient] Model response interrupted by user speech")
                 stopAudioPlayback()
+                hasOutputTranscriptionInTurn = false
                 let (interruptedID, partialAnswer) = turnState.handleInterruption()
                 if let interruptedID {
                     Task { @MainActor [owner = self.ownerSessionID, runID = self.runID] in
@@ -676,6 +766,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
             // Output Audio Transcription (Model Answer Text Stream)
             if let outTrans = serverContent["outputTranscription"] as? [String: Any],
                let text = outTrans["text"] as? String, !text.isEmpty {
+                hasOutputTranscriptionInTurn = true
                 handleStreamingAnswerChunk(text)
             }
 
@@ -687,7 +778,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
                     if (part["thought"] as? Bool) == true {
                         continue
                     }
-                    if let text = Self.TurnState.nonThoughtText(from: part) {
+                    if !hasOutputTranscriptionInTurn, let text = Self.TurnState.nonThoughtText(from: part) {
                         handleStreamingAnswerChunk(text)
                     }
                     // Audio PCM part if spoken answers are enabled
@@ -701,6 +792,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
 
             // Turn Complete Signal
             if let turnComplete = serverContent["turnComplete"] as? Bool, turnComplete {
+                hasOutputTranscriptionInTurn = false
                 finalizeCurrentAnswer()
             }
         }
@@ -718,8 +810,19 @@ public final class GeminiLiveClient: @unchecked Sendable {
 
     // MARK: - Answer Streaming to HUD
 
+    public static func displayLabel(for model: String) -> String {
+        switch model {
+        case "gemini-4-live": return "Gemini 4 Live"
+        case "gemini-3.8-live": return "Gemini 3.8 Live"
+        case "gemini-3.8-live-extended-thinking": return "Gemini 3.8 Live Thinking"
+        default: return model
+        }
+    }
+
     private func handleStreamingAnswerChunk(_ chunk: String) {
         let update = turnState.appendAnswerChunk(chunk)
+        let providerLabel = Self.displayLabel(for: currentModel)
+        let sourceLabel = configuredSourceLabel
 
         Task { @MainActor [owner = self.ownerSessionID, runID = self.runID] in
             guard let runID, self.lifecycle.isActive(runID),
@@ -729,6 +832,12 @@ public final class GeminiLiveClient: @unchecked Sendable {
                 current.answer = update.fullAnswer
                 if update.question != "Live Question" {
                     current.question = update.question
+                }
+                if current.providerLabel == nil {
+                    current.providerLabel = providerLabel
+                }
+                if current.sourceLabel == nil {
+                    current.sourceLabel = sourceLabel
                 }
                 AppState.shared.activeQA = current
             } else if AppState.shared.history.contains(where: { $0.id == update.qaID }) {
@@ -741,7 +850,9 @@ public final class GeminiLiveClient: @unchecked Sendable {
                     id: update.qaID,
                     question: update.question,
                     answer: update.fullAnswer,
-                    status: .generating
+                    status: .generating,
+                    providerLabel: providerLabel,
+                    sourceLabel: sourceLabel
                 )
                 AppState.shared.activeQA = item
             }
@@ -777,6 +888,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
         isSetupComplete: Bool,
         didRetryWithoutThinking: Bool,
         didRetryWithoutGoogleSearch: Bool = false,
+        didFallbackModel: Bool = false,
         currentReconnectAttempts: Int,
         maxReconnectAttempts: Int = GeminiLiveClient.maxReconnectAttempts
     ) -> FailureAction {
@@ -844,6 +956,10 @@ public final class GeminiLiveClient: @unchecked Sendable {
             return .retryWithoutGoogleSearch
         }
 
+        if isModelNotFound && !didFallbackModel && currentModel == Self.defaultModel {
+            return .fallbackModel(Self.fallbackModel)
+        }
+
         // 3. Stop immediately on non-retryable 400 / 404 request or model rejections
         if isModelNotFound || isInvalidArgument {
             return .stopInvalidRequest("Gemini Live rejected the session configuration or model (\(currentModel)). Check your Gemini model and API access in Settings.")
@@ -891,6 +1007,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
             isSetupComplete: isSetupComplete,
             didRetryWithoutThinking: omitThinkingConfigForStandardModel,
             didRetryWithoutGoogleSearch: omitGoogleSearchForCurrentModel,
+            didFallbackModel: didFallbackToPreviousModel,
             currentReconnectAttempts: reconnectAttempts
         )
 
@@ -909,6 +1026,16 @@ public final class GeminiLiveClient: @unchecked Sendable {
             isReconnecting = false
             connectWebSocket()
 
+        case .fallbackModel(let nextModel):
+            print("[GeminiLiveClient] Falling back from \(currentModel) to \(nextModel)...")
+            didFallbackToPreviousModel = true
+            currentModel = nextModel
+            omitThinkingConfigForStandardModel = false
+            omitGoogleSearchForCurrentModel = false
+            isSetupComplete = false
+            isReconnecting = false
+            connectWebSocket()
+
         case .stopAuthFailure(let message):
             stopPermanentFailure(status: "Authentication Failed", message: message)
 
@@ -921,6 +1048,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
         case .reconnect(let attempt, let backoff):
             isReconnecting = true
             isSetupComplete = false
+            setReadyForInput(false)
             reconnectAttempts = attempt
             stopAudioPlayback()
             let inFlightQAID = turnState.clearInFlightAnswer()
@@ -957,9 +1085,13 @@ public final class GeminiLiveClient: @unchecked Sendable {
         guard let activeRunID = self.runID else { return }
         let stoppedEpoch = lifecycle.invalidate(ifCurrent: activeRunID)
         let inFlightQAID = turnState.clearInFlightAnswer()
+        let providerLabel = Self.displayLabel(for: currentModel)
+        let sourceLabel = configuredSourceLabel
+        let failureCallback = self.onPermanentFailure
         isRunning = false
         isSetupComplete = false
         isReconnecting = false
+        hasOutputTranscriptionInTurn = false
         disconnectWebSocket()
         pendingAudioData.removeAll()
         turnState.reset()
@@ -987,9 +1119,12 @@ public final class GeminiLiveClient: @unchecked Sendable {
                 AppState.shared.activeQA = QAItem(
                     question: "Gemini Live Error",
                     answer: message,
-                    status: .error(message)
+                    status: .error(message),
+                    providerLabel: providerLabel,
+                    sourceLabel: sourceLabel
                 )
             }
+            failureCallback?(NSError(domain: "MyCluely.GeminiLive", code: 1, userInfo: [NSLocalizedDescriptionKey: message]))
         }
     }
 
@@ -1006,7 +1141,6 @@ public final class GeminiLiveClient: @unchecked Sendable {
 
         do {
             try engine.start()
-            player.play()
         } catch {
             engine.stop()
             return
@@ -1022,7 +1156,19 @@ public final class GeminiLiveClient: @unchecked Sendable {
         if audioEngine == nil {
             setupAudioPlayer()
         }
-        guard let format = audioOutputFormat, let player = audioPlayerNode else { return }
+        guard let engine = audioEngine, let format = audioOutputFormat, let player = audioPlayerNode else { return }
+
+        if !engine.isRunning {
+            do {
+                try engine.start()
+            } catch {
+                shutdownAudioPlayback()
+                return
+            }
+        }
+        if !player.isPlaying {
+            player.play()
+        }
 
         let sampleCount = pcm16Data.count / 2
         guard sampleCount > 0, let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)) else { return }
@@ -1042,7 +1188,6 @@ public final class GeminiLiveClient: @unchecked Sendable {
 
     private func stopAudioPlayback() {
         audioPlayerNode?.stop()
-        audioPlayerNode?.play()
     }
 
     private func shutdownAudioPlayback() {

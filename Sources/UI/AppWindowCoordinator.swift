@@ -81,6 +81,8 @@ public final class AppWindowCoordinator: NSObject, NSWindowDelegate {
             defer: false
         )
         window.title = title
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = NSColor(srgbRed: 17.0 / 255.0, green: 19.0 / 255.0, blue: 24.0 / 255.0, alpha: 1.0)
         window.isReleasedWhenClosed = false
         window.level = .normal
         window.contentMinSize = minimumSize

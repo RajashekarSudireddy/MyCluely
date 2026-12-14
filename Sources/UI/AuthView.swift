@@ -6,27 +6,27 @@ public struct AuthView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var authManager: AuthManager
     private let showsHUDControls: Bool
-    
+
     public enum AuthTab: String, CaseIterable, Identifiable {
         case signIn = "Sign In"
         case signUp = "Create Account"
-        
+
         public var id: String { rawValue }
     }
-    
+
     @State private var activeTab: AuthTab = .signIn
     @State private var email: String = ""
     @State private var displayName: String = ""
     @State private var password: String = ""
     @State private var confirmPassword: String = ""
     @State private var showPassword: Bool = false
-    
+
     public init(appState: AppState, showsHUDControls: Bool = true) {
         self.appState = appState
         self.authManager = appState.authManager
         self.showsHUDControls = showsHUDControls
     }
-    
+
     public var body: some View {
         VStack(spacing: 0) {
             if authManager.showGoogleSheet {
@@ -35,245 +35,240 @@ public struct AuthView: View {
                     authManager: authManager,
                     showsHUDControls: showsHUDControls
                 )
-                    .transition(.asymmetric(
-                        insertion: .opacity.combined(with: .scale(scale: 0.95)),
-                        removal: .opacity.combined(with: .scale(scale: 0.95))
-                    ))
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .scale(scale: 0.96)),
+                    removal: .opacity.combined(with: .scale(scale: 0.96))
+                ))
             } else {
                 authCardContent
                     .transition(.asymmetric(
-                        insertion: .opacity.combined(with: .scale(scale: 0.95)),
-                        removal: .opacity.combined(with: .scale(scale: 0.95))
+                        insertion: .opacity.combined(with: .scale(scale: 0.96)),
+                        removal: .opacity.combined(with: .scale(scale: 0.96))
                     ))
             }
         }
+        .preferredColorScheme(.dark)
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: authManager.showGoogleSheet)
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: activeTab)
     }
-    
+
     // MARK: - Auth Card Content
-    
+
     private var authCardContent: some View {
         VStack(spacing: 14) {
-            // Header
             headerSection
-            
-            // Tab Selector
             tabSelector
-            
-            // Error Message Banner
+
             if let error = authManager.errorMessage {
                 errorMessageBanner(error)
             }
-            
-            // Form Fields
+
             inputFields
-            
-            // Primary Action Button
             primaryActionButton
-            
-            // Divider
             dividerSection
-            
-            // Google Sign-In / Sign-Up Button
             googleAuthButton
-            
-            // Footer switch
             footerToggle
         }
-        .padding(16)
+        .padding(18)
+        .background {
+            if !showsHUDControls {
+                RoundedRectangle(cornerRadius: Theme.cardCornerRadius, style: .continuous)
+                    .fill(Theme.surfaceLow)
+            }
+        }
+        .overlay {
+            if !showsHUDControls {
+                RoundedRectangle(cornerRadius: Theme.cardCornerRadius, style: .continuous)
+                    .stroke(Theme.borderSubtle, lineWidth: 1)
+            }
+        }
         .frame(width: 372)
     }
-    
-    // MARK: - Header
-    
-    private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .center, spacing: 8) {
-                ZStack {
-                    Circle()
-                        .fill(Theme.accentColor.opacity(0.18))
-                        .frame(width: 26, height: 26)
-                    
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 13))
-                        .foregroundColor(Theme.accentColor)
-                }
-                
-                HStack(spacing: 6) {
-                    Text("MyCluely")
-                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
-                        .foregroundColor(.primary)
-                    
-                    Text("PROTECTED")
-                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                        .font(.system(size: 8.5, weight: .black))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Theme.accentColor.opacity(0.18))
-                        .foregroundColor(Theme.accentColor)
-                        .cornerRadius(4)
-                }
-                
-                Spacer()
 
-                if showsHUDControls { HUDMinimizeButton() }
+    // MARK: - Header
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Theme.primaryBlue.opacity(0.16))
+                        .frame(width: 28, height: 28)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Theme.primaryBlue.opacity(0.35), lineWidth: 1)
+                        )
+
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(Theme.primaryLight)
+                }
+
+                Text("MyCluely")
+                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    .font(.system(size: 14.5, weight: .bold))
+                    .foregroundColor(Theme.onSurface)
+
+                Spacer(minLength: 4)
+
+                if showsHUDControls {
+                    HUDMinimizeButton()
+                } else {
+                    StitchStatusPill("AES-GCM-256", color: Theme.tertiaryGreen)
+                }
             }
 
-            Text("Authentication required to access audio monitoring")
+            Text("Authentication required to unlock your encrypted BYOK vault and live audio session.")
                 .font(.system(size: 10.5))
-                .foregroundColor(.secondary)
-                .padding(.leading, 34)
+                .foregroundColor(Theme.onSurfaceVariant)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 37)
         }
     }
-    
+
     // MARK: - Tab Selector
-    
+
     private var tabSelector: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 4) {
             ForEach(AuthTab.allCases) { tab in
                 let isSelected = activeTab == tab
                 Button(action: {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
                         activeTab = tab
                         authManager.errorMessage = nil
                     }
                 }) {
                     Text(tab.rawValue)
                         .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundColor(isSelected ? .primary : .secondary)
+                        .foregroundColor(isSelected ? Theme.onSurface : Theme.onSurfaceVariant)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 6)
                         .background(
-                            isSelected ? Color.primary.opacity(0.1) : Color.clear
+                            isSelected ? Theme.surfaceHigh : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
                         )
-                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                .stroke(isSelected ? Theme.borderMedium : Color.clear, lineWidth: 1)
+                        )
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(2.5)
-        .background(Color.primary.opacity(0.05))
-        .cornerRadius(8)
+        .padding(3.5)
+        .stitchCard(background: Theme.surfaceLowest, cornerRadius: 9, borderColor: Theme.borderSubtle, lineWidth: 1)
     }
-    
+
     // MARK: - Input Fields
-    
+
     private var inputFields: some View {
         VStack(spacing: 8) {
-            // Display Name (Only in Sign Up)
             if activeTab == .signUp {
                 HStack(spacing: 8) {
                     Image(systemName: "person.fill")
                         .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Theme.onSurfaceVariant)
                         .frame(width: 16)
-                    
+
                     TextField("Full Name (e.g. Alex Chen)", text: $displayName)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
+                        .foregroundColor(Theme.onSurface)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.05))
-                .cornerRadius(Theme.buttonCornerRadius)
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                        .stroke(Color.white.opacity(0.1), lineWidth: 1)
-                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .stitchCard(background: Theme.surfaceLowest, cornerRadius: Theme.buttonCornerRadius, borderColor: Theme.borderMedium, lineWidth: 1)
             }
-            
-            // Email Field
+
             HStack(spacing: 8) {
                 Image(systemName: "envelope.fill")
                     .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(Theme.onSurfaceVariant)
                     .frame(width: 16)
-                
+
                 TextField("Email address", text: $email)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
+                    .foregroundColor(Theme.onSurface)
                     .onSubmit(submitForm)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .background(Color.primary.opacity(0.05))
-            .cornerRadius(Theme.buttonCornerRadius)
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
-            )
-            
-            // Password Field
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .stitchCard(background: Theme.surfaceLowest, cornerRadius: Theme.buttonCornerRadius, borderColor: Theme.borderMedium, lineWidth: 1)
+
+            let passwordPlaceholder = activeTab == .signIn ? "Password" : "Create password (min. 12 characters)"
             HStack(spacing: 8) {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(Theme.onSurfaceVariant)
                     .frame(width: 16)
-                
+
                 if showPassword {
-                    TextField("Password (min. 12 characters)", text: $password)
+                    TextField(passwordPlaceholder, text: $password)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
+                        .foregroundColor(Theme.onSurface)
                         .onSubmit(submitForm)
                 } else {
-                    SecureField("Password (min. 12 characters)", text: $password)
+                    SecureField(passwordPlaceholder, text: $password)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
+                        .foregroundColor(Theme.onSurface)
                         .onSubmit(submitForm)
                 }
-                
+
                 Button(action: { showPassword.toggle() }) {
                     Image(systemName: showPassword ? "eye.slash" : "eye")
                         .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Theme.onSurfaceVariant)
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .background(Color.primary.opacity(0.05))
-            .cornerRadius(Theme.buttonCornerRadius)
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
-            )
-            
-            // Confirm Password Field (Only in Sign Up)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .stitchCard(background: Theme.surfaceLowest, cornerRadius: Theme.buttonCornerRadius, borderColor: Theme.borderMedium, lineWidth: 1)
+
             if activeTab == .signUp {
+                HStack(spacing: 6) {
+                    Image(systemName: password.count >= 12 ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(password.count >= 12 ? Theme.tertiaryGreen : Theme.mutedText)
+                    Text(password.count >= 12 ? "12+ characters met" : "\(password.count) / 12 characters minimum")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(password.count >= 12 ? Theme.tertiaryGreen : Theme.mutedText)
+                    Spacer()
+                }
+                .padding(.horizontal, 2)
+
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield.fill")
                         .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Theme.onSurfaceVariant)
                         .frame(width: 16)
-                    
+
                     if showPassword {
                         TextField("Confirm password", text: $confirmPassword)
                             .textFieldStyle(.plain)
                             .font(.system(size: 11.5))
+                            .foregroundColor(Theme.onSurface)
                             .onSubmit(submitForm)
                     } else {
                         SecureField("Confirm password", text: $confirmPassword)
                             .textFieldStyle(.plain)
                             .font(.system(size: 11.5))
+                            .foregroundColor(Theme.onSurface)
                             .onSubmit(submitForm)
                     }
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.05))
-                .cornerRadius(Theme.buttonCornerRadius)
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                        .stroke(Color.white.opacity(0.1), lineWidth: 1)
-                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .stitchCard(background: Theme.surfaceLowest, cornerRadius: Theme.buttonCornerRadius, borderColor: Theme.borderMedium, lineWidth: 1)
             }
         }
     }
-    
+
     // MARK: - Primary Action Button
-    
+
     private var primaryActionButton: some View {
         Button(action: submitForm) {
             HStack(spacing: 6) {
@@ -285,36 +280,32 @@ public struct AuthView: View {
                     .font(.system(size: 12, weight: .semibold))
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 7.5)
-            .background(
-                LinearGradient(
-                    colors: [Theme.accentColor, Theme.accentColor.opacity(0.85)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
+            .padding(.vertical, 8.5)
+            .background(Theme.primaryBlue, in: RoundedRectangle(cornerRadius: Theme.buttonCornerRadius, style: .continuous))
             .foregroundColor(.white)
-            .cornerRadius(Theme.buttonCornerRadius)
-            .shadow(color: Theme.accentColor.opacity(0.35), radius: 6, y: 2)
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.buttonCornerRadius, style: .continuous)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
+            )
         }
         .buttonStyle(.plain)
         .disabled(authManager.isLoading)
     }
-    
+
     // MARK: - Divider
-    
+
     private var dividerSection: some View {
         HStack(spacing: 8) {
-            Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 1)
+            Rectangle().fill(Theme.borderSubtle).frame(height: 1)
             Text("OR")
-                .font(.system(size: 9.5, weight: .bold))
-                .foregroundColor(.secondary.opacity(0.7))
-            Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 1)
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(Theme.mutedText)
+            Rectangle().fill(Theme.borderSubtle).frame(height: 1)
         }
     }
-    
+
     // MARK: - Google Sign-In Button
-    
+
     private var googleAuthButton: some View {
         Button(action: {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
@@ -323,68 +314,69 @@ public struct AuthView: View {
         }) {
             HStack(spacing: 8) {
                 GoogleLogoView(size: 15)
-                
+
                 Text(activeTab == .signIn ? "Continue with Google" : "Sign up with Google")
                     .font(.system(size: 11.5, weight: .semibold))
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
-            .background(Color.white)
-            .foregroundColor(Color.black.opacity(0.85))
-            .cornerRadius(Theme.buttonCornerRadius)
-            .shadow(color: Color.black.opacity(0.18), radius: 4, y: 1.5)
+            .padding(.vertical, 8)
+            .background(Color(hex: 0xF4F5F8), in: RoundedRectangle(cornerRadius: Theme.buttonCornerRadius, style: .continuous))
+            .foregroundColor(Color(hex: 0x111318))
             .overlay(
-                RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                    .stroke(Color.white.opacity(0.4), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: Theme.buttonCornerRadius, style: .continuous)
+                    .stroke(Color.white.opacity(0.35), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
     }
-    
+
     // MARK: - Footer Toggle
-    
+
     private var footerToggle: some View {
         HStack(spacing: 4) {
             Text(activeTab == .signIn ? "Don't have an account?" : "Already have an account?")
                 .font(.system(size: 10.5))
-                .foregroundColor(.secondary)
-            
+                .foregroundColor(Theme.onSurfaceVariant)
+
             Button(activeTab == .signIn ? "Sign up" : "Sign in") {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
                     activeTab = (activeTab == .signIn ? .signUp : .signIn)
                     authManager.errorMessage = nil
                 }
             }
             .font(.system(size: 10.5, weight: .semibold))
-            .foregroundColor(Theme.accentColor)
+            .foregroundColor(Theme.primaryLight)
             .buttonStyle(.plain)
         }
         .padding(.top, 2)
     }
-    
+
     // MARK: - Error Banner
-    
+
     private func errorMessageBanner(_ message: String) -> some View {
-        HStack(alignment: .center, spacing: 6) {
+        HStack(alignment: .center, spacing: 7) {
             Image(systemName: "exclamationmark.circle.fill")
-                .foregroundColor(.red)
-                .font(.system(size: 11))
-            
+                .foregroundColor(Theme.errorCoral)
+                .font(.system(size: 11.5))
+
             Text(message)
                 .font(.system(size: 10.5))
-                .foregroundColor(.red)
+                .foregroundColor(Theme.errorCoral)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
-            
-            Spacer()
+
+            Spacer(minLength: 4)
         }
-        .padding(8)
-        .background(Color.red.opacity(0.12))
-        .cornerRadius(6)
+        .padding(9)
+        .background(Theme.errorRed.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Theme.errorRed.opacity(0.35), lineWidth: 1)
+        )
     }
-    
+
     // MARK: - Submission
-    
+
     private func submitForm() {
         Task {
             do {

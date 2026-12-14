@@ -270,7 +270,19 @@ struct OpenAILiveClientTestsRunner {
         turnState.onResponseCreated()
         check(!turnState.isAudioMutedForInterruption, "Unmute audio deltas when next response.created arrives")
 
-        print("   ✅ Per-turn question isolation, late Whisper item_id routing, and interruption verified")
+        // Pre-bound manual text turn preserves the exact QAItem UUID across response.created -> delta -> done
+        let manualQAID = UUID()
+        turnState.prepareManualTurn(qaID: manualQAID, itemID: "manual_1", question: "Explain Raft log compaction")
+        turnState.onResponseCreated()
+        let manualDelta = turnState.onAnswerDelta("Raft takes periodic snapshots.")
+        check(manualDelta.qaID == manualQAID && manualDelta.question == "Explain Raft log compaction", "Manual text turn keeps pre-bound QAItem UUID across response.created")
+        let manualDone = turnState.onResponseDone(fallbackTranscript: nil)
+        check(manualDone.qaID == manualQAID && manualDone.finalAnswer == "Raft takes periodic snapshots.", "Manual text turn finalizes with the same QAItem UUID")
+
+        let textPayloads = OpenAILiveClient.makeClientTextPromptPayloads(text: "Explain Raft", itemID: "manual_1")
+        check(textPayloads.count == 2 && (textPayloads[0]["type"] as? String) == "conversation.item.create" && (textPayloads[1]["type"] as? String) == "response.create", "Build OpenAI Realtime client text prompt payloads")
+
+        print("   ✅ Per-turn question isolation, late Whisper item_id routing, manual text turns, and interruption verified")
     }
 
     // MARK: - 6. Test Gemini Live Turn Accumulation, Interruption, Thought Filter & Setup Retry
@@ -297,38 +309,38 @@ struct OpenAILiveClientTestsRunner {
         let nextTurnChunk = geminiTurn.appendAnswerChunk("Fresh turn answer.")
         check(nextTurnChunk.qaID != chunk1.qaID && nextTurnChunk.fullAnswer == "Fresh turn answer.", "Next turn must never concatenate onto interrupted partial text")
 
-        // Setup payload & thinkingConfig retry once on gemini-3.8-live invalid-argument failure
+        // Setup payload & thinkingConfig retry once on gemini-4-live invalid-argument failure
         let retryAction = GeminiLiveClient.evaluateFailure(
             httpStatus: nil,
             closeCode: 1007,
             closeReason: "Invalid value at 'setup.generation_config.thinking_config'",
             serverError: nil,
             errorDescription: nil,
-            currentModel: "gemini-3.8-live",
+            currentModel: "gemini-4-live",
             isSetupComplete: false,
             didRetryWithoutThinking: false,
             currentReconnectAttempts: 0
         )
-        check(retryAction == .retryWithoutThinkingConfig, "Retry setup once without thinkingConfig on gemini-3.8-live invalid-argument error")
+        check(retryAction == .retryWithoutThinkingConfig, "Retry setup once without thinkingConfig on gemini-4-live invalid-argument error")
 
-        let standardPayload = GeminiLiveClient.makeSetupPayload(model: "gemini-3.8-live", omitThinkingForStandardModel: false)
+        let standardPayload = GeminiLiveClient.makeSetupPayload(model: "gemini-4-live", omitThinkingForStandardModel: false)
         let standardSetup = standardPayload["setup"] as? [String: Any]
         let standardGenConfig = standardSetup?["generationConfig"] as? [String: Any]
         let standardThinking = standardGenConfig?["thinkingConfig"] as? [String: Any]
-        check(standardThinking?["thinkingBudget"] as? Int == 0, "Configure 0 thinkingBudget on default gemini-3.8-live")
+        check(standardThinking?["thinkingBudget"] as? Int == 0, "Configure 0 thinkingBudget on default gemini-4-live")
         let standardTools = standardSetup?["tools"] as? [[String: Any]]
-        check(standardTools?.contains(where: { $0["googleSearch"] != nil }) == true, "Enable googleSearch tool on default gemini-3.8-live setup")
+        check(standardTools?.contains(where: { $0["googleSearch"] != nil }) == true, "Enable googleSearch tool on default gemini-4-live setup")
         let standardSystemParts = (standardSetup?["systemInstruction"] as? [String: Any])?["parts"] as? [[String: Any]]
         let standardSystemText = standardSystemParts?.first?["text"] as? String ?? ""
         check(standardSystemText.contains("Never refuse") && standardSystemText.contains("concrete facts"), "Gemini Live setup prompt must enforce anti-refusal and concrete facts")
         check(!standardSystemText.contains("cannot be verified"), "Gemini Live setup prompt must not contain refusal guidance")
 
-        let fallbackPayload = GeminiLiveClient.makeSetupPayload(model: "gemini-3.8-live", omitThinkingForStandardModel: true)
+        let fallbackPayload = GeminiLiveClient.makeSetupPayload(model: "gemini-4-live", omitThinkingForStandardModel: true)
         let fallbackSetup = fallbackPayload["setup"] as? [String: Any]
         let fallbackGenConfig = fallbackSetup?["generationConfig"] as? [String: Any]
-        check(fallbackGenConfig?["thinkingConfig"] == nil, "Omit thinkingConfig when retrying standard gemini-3.8-live")
+        check(fallbackGenConfig?["thinkingConfig"] == nil, "Omit thinkingConfig when retrying standard gemini-4-live")
         let fallbackTools = fallbackSetup?["tools"] as? [[String: Any]]
-        check(fallbackTools?.contains(where: { $0["googleSearch"] != nil }) == true, "Preserve googleSearch tool when retrying gemini-3.8-live without thinkingConfig")
+        check(fallbackTools?.contains(where: { $0["googleSearch"] != nil }) == true, "Preserve googleSearch tool when retrying gemini-4-live without thinkingConfig")
 
         let retryGoogleSearchAction = GeminiLiveClient.evaluateFailure(
             httpStatus: nil,
@@ -336,13 +348,47 @@ struct OpenAILiveClientTestsRunner {
             closeReason: "Invalid value at 'setup.tools'",
             serverError: nil,
             errorDescription: nil,
-            currentModel: "gemini-3.8-live",
+            currentModel: "gemini-4-live",
             isSetupComplete: false,
             didRetryWithoutThinking: false,
             didRetryWithoutGoogleSearch: false,
             currentReconnectAttempts: 0
         )
         check(retryGoogleSearchAction == .retryWithoutGoogleSearch, "Retry once without googleSearch if server rejects setup.tools")
+
+        let modelFallbackAction = GeminiLiveClient.evaluateFailure(
+            httpStatus: 404,
+            closeCode: nil,
+            closeReason: "models/gemini-4-live is not found for API version v1beta",
+            serverError: nil,
+            errorDescription: nil,
+            currentModel: "gemini-4-live",
+            isSetupComplete: false,
+            didRetryWithoutThinking: false,
+            didRetryWithoutGoogleSearch: false,
+            didFallbackModel: false,
+            currentReconnectAttempts: 0
+        )
+        check(modelFallbackAction == .fallbackModel("gemini-3.8-live"), "Fallback from gemini-4-live to gemini-3.8-live on 404 / model not found")
+
+        let exhaustedFallbackAction = GeminiLiveClient.evaluateFailure(
+            httpStatus: 404,
+            closeCode: nil,
+            closeReason: "models/gemini-3.8-live is not found",
+            serverError: nil,
+            errorDescription: nil,
+            currentModel: "gemini-3.8-live",
+            isSetupComplete: false,
+            didRetryWithoutThinking: false,
+            didRetryWithoutGoogleSearch: false,
+            didFallbackModel: true,
+            currentReconnectAttempts: 0
+        )
+        if case .stopInvalidRequest = exhaustedFallbackAction {
+            // Expected
+        } else {
+            check(false, "Stop cleanly when fallback model is also unavailable")
+        }
 
         let noSearchPayload = GeminiLiveClient.makeSetupPayload(model: "gemini-3.8-live-extended-thinking", omitThinkingForStandardModel: true, includeGoogleSearch: false)
         let extendedSetup = noSearchPayload["setup"] as? [String: Any]
@@ -357,7 +403,7 @@ struct OpenAILiveClientTestsRunner {
             closeReason: "API key not valid. Please pass a valid API key.",
             serverError: nil,
             errorDescription: nil,
-            currentModel: "gemini-3.8-live",
+            currentModel: "gemini-4-live",
             isSetupComplete: false,
             didRetryWithoutThinking: false,
             currentReconnectAttempts: 0
@@ -368,7 +414,15 @@ struct OpenAILiveClientTestsRunner {
             check(false, "Gemini close code 1008 / invalid API key must stop reconnecting immediately")
         }
 
-        print("   ✅ Gemini Live input accumulation, thought filter, interruption, and setup retry verified")
+        let manualGeminiID = UUID()
+        geminiTurn.prepareManualTurn(qaID: manualGeminiID, question: "Compare TCP and QUIC")
+        let manualGeminiChunk = geminiTurn.appendAnswerChunk("QUIC runs over UDP with 0-RTT.")
+        check(manualGeminiChunk.qaID == manualGeminiID && manualGeminiChunk.question == "Compare TCP and QUIC", "Gemini manual turn keeps pre-bound QAItem UUID and question")
+        let geminiTextPayload = GeminiLiveClient.makeClientTextTurnPayload(text: "Compare TCP and QUIC")
+        let clientContent = geminiTextPayload["clientContent"] as? [String: Any]
+        check(clientContent?["turnComplete"] as? Bool == true, "Gemini clientContent text turn marks turnComplete true")
+
+        print("   ✅ Gemini Live input accumulation, thought filter, manual text turn, interruption, and setup retry verified")
     }
 
     // MARK: - 7. Test Live Realtime WebSocket Handshake (Opt-In Only)

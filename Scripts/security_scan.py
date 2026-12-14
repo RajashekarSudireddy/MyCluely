@@ -26,7 +26,7 @@ PATTERNS = {
     "internal-url": rb"(?i)\b(?:https?|wss?)://(?:localhost|127\.0\.0\.1|10\.[0-9.]+|192\.168\.[0-9.]+|[a-z0-9.-]+\.(?:internal|local|corp))(?=[:/\s\"']|$)",
 }
 COMPILED = {name: re.compile(pattern) for name, pattern in PATTERNS.items()}
-GENERATED = {"node_modules", ".next", "out", ".build", "build", ".spm-test", ".tmp", "ModuleCache", "ModuleCache.noindex", "1MTWNDVONU6Q"}
+GENERATED = {"node_modules", ".next", "out", ".build", "build", ".spm-test", ".tmp", "ModuleCache", "ModuleCache.noindex", "1MTWNDVONU6Q", ".taste-skill", "shots"}
 
 
 def scan(data):

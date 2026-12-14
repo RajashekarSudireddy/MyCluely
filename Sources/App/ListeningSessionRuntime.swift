@@ -60,7 +60,7 @@ extension ListeningSessionController {
                 if runtime.consentedOwner != owner {
                     let alert = NSAlert()
                     alert.messageText = "Start listening with MyCluely?"
-                    alert.informativeText = "MyCluely captures the selected microphone or system audio. Cloud Live sends audio to the selected AI provider. Local STT transcribes on-device and sends detected questions to Gemini. Obtain consent from everyone whose speech you capture."
+                    alert.informativeText = "MyCluely captures the selected microphone or system audio. Cloud Live streams audio to the selected AI provider (Gemini or OpenAI). Local STT transcribes on-device and sends detected questions to your selected provider (Gemini or OpenRouter). Obtain consent from everyone whose speech you capture."
                     alert.addButton(withTitle: "Start Listening")
                     alert.addButton(withTitle: "Cancel")
                     guard alert.runModal() == .alertFirstButtonReturn else { throw CancellationError() }
@@ -126,20 +126,45 @@ extension ListeningSessionController {
                 AudioManager.shared.onAudioBuffer = nil
                 AudioManager.shared.onCaptureFailure = nil
                 SpeechTranscriber.shared.onFailure = nil
+                GeminiLiveClient.shared.onPermanentFailure = nil
+                OpenAILiveClient.shared.onPermanentFailure = nil
                 await AudioManager.shared.stop()
             },
             startEngine: { configuration in
                 GeminiLiveClient.shared.shouldSpeakAnswers = AppState.shared.speakAnswersAloud
                 OpenAILiveClient.shared.shouldSpeakAnswers = AppState.shared.speakAnswersAloud
+                let generation = runtime.controller?.generation
+                let owner = runtime.controller?.ownerSessionID
                 if configuration.answeringMode == .liveStreaming && configuration.aiProvider != .openRouter {
                     switch configuration.aiProvider {
-                    case .gemini: GeminiLiveClient.shared.start()
-                    case .openAI: OpenAILiveClient.shared.start()
+                    case .gemini:
+                        if let generation, let owner {
+                            GeminiLiveClient.shared.onPermanentFailure = { error in
+                                Task { @MainActor in
+                                    guard runtime.controller?.isCurrentSession(generation: generation, ownerSessionID: owner) == true else { return }
+                                    runtime.controller?.captureFailed(error)
+                                }
+                            }
+                            GeminiLiveClient.shared.start(configuration: configuration, ownerSessionID: owner)
+                        } else {
+                            GeminiLiveClient.shared.start()
+                        }
+                    case .openAI:
+                        if let generation, let owner {
+                            OpenAILiveClient.shared.onPermanentFailure = { error in
+                                Task { @MainActor in
+                                    guard runtime.controller?.isCurrentSession(generation: generation, ownerSessionID: owner) == true else { return }
+                                    runtime.controller?.captureFailed(error)
+                                }
+                            }
+                            OpenAILiveClient.shared.start(configuration: configuration, ownerSessionID: owner)
+                        } else {
+                            OpenAILiveClient.shared.start()
+                        }
                     case .openRouter: break
                     }
                 } else {
-                    if let controller = runtime.controller, let owner = controller.ownerSessionID {
-                        let generation = controller.generation
+                    if let generation, let owner {
                         SpeechTranscriber.shared.onFailure = { error in
                             Task { @MainActor in
                                 guard runtime.controller?.isCurrentSession(generation: generation, ownerSessionID: owner) == true else { return }
@@ -150,11 +175,15 @@ extension ListeningSessionController {
                     SpeechTranscriber.shared.start()
                     if configuration.aiProvider == .openRouter {
                         AppState.shared.liveStreamingStatus = "OpenRouter Active"
+                    } else {
+                        AppState.shared.liveStreamingStatus = "Local STT Active"
                     }
                 }
             },
             stopEngines: {
                 AnswerService.shared.cancelAll()
+                GeminiLiveClient.shared.onPermanentFailure = nil
+                OpenAILiveClient.shared.onPermanentFailure = nil
                 if var item = AppState.shared.activeQA, item.status == .generating {
                     item.status = .error("The answer request stopped before it completed.")
                     AppState.shared.activeQA = item
@@ -171,9 +200,13 @@ extension ListeningSessionController {
             },
             stateChanged: { phase, error in
                 let state = AppState.shared
+                let wasListening = state.isListening
                 state.isListening = phase == .listening || phase == .paused
                 state.isPaused = phase == .paused
                 state.permissionMessage = error
+                if phase == .listening && (!wasListening || state.sessionStartedAt == nil) {
+                    state.sessionStartedAt = Date()
+                }
                 if phase == .stopping || phase == .starting {
                     if var item = state.activeQA, item.status == .generating || item.status == .detecting {
                         item.status = .error("The session stopped or changed before the answer completed.")
@@ -182,6 +215,7 @@ extension ListeningSessionController {
                 }
                 if phase == .stopped {
                     state.audioLevel = 0
+                    state.sessionStartedAt = nil
                     state.liveStreamingStatus = "Inactive"
                 }
             }

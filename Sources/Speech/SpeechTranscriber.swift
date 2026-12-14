@@ -72,10 +72,15 @@ public final class SpeechTranscriber: @unchecked Sendable {
         if state.activeQA != nil {
             state.dismissActiveQA()
         }
+        let providerLabel: String = state.usesOpenRouterAnswers
+            ? AnswerService.providerDisplayLabel(for: state.openRouterModelName, backend: .openRouter)
+            : AnswerService.providerDisplayLabel(for: state.modelName, backend: .gemini)
         let item = QAItem(
             question: question,
             answer: "",
-            status: state.autoAnswer ? .generating : .detecting
+            status: state.autoAnswer ? .generating : .detecting,
+            providerLabel: providerLabel,
+            sourceLabel: state.audioSource.rawValue
         )
         state.activeQA = item
         if state.autoAnswer {

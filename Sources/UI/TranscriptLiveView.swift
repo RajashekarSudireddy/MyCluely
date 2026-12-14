@@ -4,130 +4,134 @@ import SwiftUI
 public struct TranscriptLiveView: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var session = ListeningSessionController.shared
-    
+
     public init(appState: AppState) {
         self.appState = appState
     }
-    
+
     public init() {
         self.appState = AppState.shared
     }
-    
+
     public var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            // Equalizer Bars
-            HStack(spacing: 2.5) {
-                ForEach(0..<4) { index in
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(audioStateColor)
-                        .frame(width: 3, height: barHeight(for: index))
-                        .animation(.spring(response: 0.18, dampingFraction: 0.5), value: appState.audioLevel)
-                }
+        HStack(alignment: .center, spacing: 9) {
+            ZStack {
+                Circle()
+                    .fill(audioStateColor.opacity(0.12))
+                    .frame(width: 24, height: 24)
+                    .overlay(
+                        Circle()
+                            .stroke(audioStateColor.opacity(0.24), lineWidth: 1)
+                    )
+                Image(systemName: appState.audioSource.iconName)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(audioStateColor)
             }
-            .frame(width: 20, height: 18)
-            
-            // Speech Text or State
-            Group {
-                if session.phase == .starting {
-                    Text("Starting audio session…")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(Theme.accentColor)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if session.phase == .stopping {
-                    Text("Stopping audio session…")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(Theme.stoppedColor)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if !appState.isListening {
-                    Text("Stopped • Select Listen to start")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(Theme.stoppedColor)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if appState.isPaused {
-                    Text("Paused • Select Resume to continue")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(Theme.pausedColor)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if appState.liveTranscript.isEmpty {
-                    Text("Listening for questions...")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundColor(.secondary.opacity(0.8))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    Text(appState.liveTranscript)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.primary)
-                        .lineLimit(2)
-                        .truncationMode(.head)
-                        .textSelection(.enabled)
-                }
+            .frame(width: 24, height: 24)
+
+            transcriptContent
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 7) {
+                StitchEqualizerBars(
+                    level: appState.audioLevel,
+                    isActive: appState.isListening,
+                    isPaused: appState.isPaused,
+                    barCount: 6,
+                    maxHeight: 14
+                )
+
+                StitchStatusPill(badgeTitle, color: badgeColor, showDot: true)
+                    .help(badgeHelp)
             }
-            
-            Spacer(minLength: 4)
-            
-            HStack(spacing: 4) {
-                Circle().fill(badgeColor).frame(width: 5, height: 5)
-                Text(badgeTitle)
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .foregroundColor(badgeColor)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(badgeColor.opacity(0.12))
-            .cornerRadius(5)
-            .help(badgeHelp)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Theme.cardBackground)
-        .cornerRadius(Theme.innerCornerRadius)
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.innerCornerRadius)
-                .stroke(Theme.borderStroke, lineWidth: 1)
+        .padding(.vertical, 8)
+        .stitchCard(
+            background: Theme.surfaceLowest,
+            cornerRadius: 10,
+            borderColor: appState.isListening && !appState.isPaused
+                ? Theme.tertiaryGreen.opacity(0.24)
+                : Theme.borderSubtle,
+            lineWidth: 1
         )
     }
-    
+
+    @ViewBuilder
+    private var transcriptContent: some View {
+        if session.phase == .starting {
+            Text("Starting audio session…")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(Theme.primaryLight)
+                .lineLimit(1)
+        } else if session.phase == .stopping {
+            Text("Stopping audio session…")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(Theme.mutedText)
+                .lineLimit(1)
+        } else if !appState.isListening {
+            Text("\(appState.audioSource.rawValue) · Stopped")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(Theme.mutedText)
+                .lineLimit(1)
+        } else if appState.isPaused {
+            Text("Paused · Resume to continue")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(Theme.warningAmber)
+                .lineLimit(1)
+        } else if appState.liveTranscript.isEmpty {
+            Text("\(appState.audioSource.rawValue) active")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(Theme.onSurfaceVariant)
+                .lineLimit(1)
+        } else {
+            Text(appState.liveTranscript)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(Theme.onSurface)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var audioStateColor: Color {
-        if !appState.isListening { return Theme.stoppedColor }
-        if appState.isPaused { return Theme.pausedColor }
-        return appState.answeringMode == .liveStreaming ? Theme.liveBadgeColor : Theme.listeningColor
+        if session.phase == .starting { return Theme.primaryBlue }
+        if session.phase == .stopping || !appState.isListening { return Theme.mutedText }
+        if appState.isPaused { return Theme.warningAmber }
+        return Theme.tertiaryGreen
     }
 
     private var badgeTitle: String {
-        if !appState.isListening { return "STOPPED" }
+        if !appState.isListening { return "IDLE" }
         if appState.isPaused { return "PAUSED" }
-        return appState.answeringMode == .liveStreaming ? "LIVE" : "LOCAL"
+        if appState.answeringMode == .localSTT || appState.aiProvider == .openRouter {
+            return "LOCAL"
+        }
+        if appState.liveStreamingStatus.contains("Reconnecting") {
+            return "RETRY"
+        }
+        return "16 KHZ"
     }
 
     private var badgeColor: Color {
-        if !appState.isListening { return Theme.stoppedColor }
-        if appState.isPaused { return Theme.pausedColor }
-        if appState.answeringMode == .localSTT { return Theme.listeningColor }
-        if appState.liveStreamingStatus.contains("Reconnecting") { return .orange }
-        return appState.liveStreamingStatus.contains("Active") ? Theme.liveBadgeColor : Theme.stoppedColor
+        if !appState.isListening { return Theme.mutedText }
+        if appState.isPaused { return Theme.warningAmber }
+        if appState.answeringMode == .localSTT || appState.aiProvider == .openRouter { return Theme.tertiaryGreen }
+        if appState.liveStreamingStatus.contains("Reconnecting") { return Theme.warningAmber }
+        if appState.liveStreamingStatus.contains("Active") || appState.liveStreamingStatus.contains("Preview") {
+            return Theme.tertiaryGreen
+        }
+        return Theme.primaryLight
     }
 
     private var badgeHelp: String {
         if !appState.isListening { return "The listening session is stopped." }
         if appState.isPaused { return "New audio is paused." }
         if appState.answeringMode == .localSTT {
-            return "Local speech recognition. Detected questions are sent to Gemini."
+            let providerName = appState.usesOpenRouterAnswers ? "OpenRouter" : "Gemini"
+            return "Local speech recognition. Detected questions are sent to \(providerName)."
         }
         return "\(appState.aiProvider.shortName): \(appState.liveStreamingStatus)"
-    }
-
-    private func barHeight(for index: Int) -> CGFloat {
-        if !appState.isListening || appState.isPaused { return 4 }
-        let factor = CGFloat(index + 1) * 0.25
-        let base: CGFloat = 3.5
-        let dynamic = CGFloat(appState.audioLevel) * 14 * factor
-        return min(16, max(base, base + dynamic))
     }
 }

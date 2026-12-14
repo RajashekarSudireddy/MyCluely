@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Combine
+import CryptoKit
 
 public enum AudioSourceType: String, CaseIterable, Identifiable, Sendable {
     case systemAudio = "System Audio"
@@ -56,6 +57,30 @@ public enum AnsweringMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum HUDAnchorPosition: String, CaseIterable, Identifiable, Sendable {
+    case topRight = "Top Right"
+    case topCenter = "Top Center"
+    case floatingFree = "Floating Free"
+
+    public var id: String { rawValue }
+
+    public var subtitle: String {
+        switch self {
+        case .topRight: return "Recommended"
+        case .topCenter: return "Notch Friendly"
+        case .floatingFree: return "Draggable"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .topRight: return "arrow.up.to.line"
+        case .topCenter: return "rectangle.topthird.inset.filled"
+        case .floatingFree: return "hand.raised"
+        }
+    }
+}
+
 @MainActor
 public final class AppState: ObservableObject {
     public static let shared = AppState()
@@ -67,6 +92,8 @@ public final class AppState: ObservableObject {
     private var isUpdatingOpenAIKey = false
     private var isUpdatingOpenRouterKey = false
     private var isApplyingSyncedSettings = false
+    private var isLoadingAccountPreferences = false
+    private var activePreferenceScope: String?
     private var presentationSessionID: UUID?
     private var isSigningOut = false
     private var cancellables = Set<AnyCancellable>()
@@ -75,6 +102,7 @@ public final class AppState: ObservableObject {
     public var onSessionStopRequested: (() -> Void)?
     public var onSettingsRequested: (() -> Void)?
     public var onSpeechPreferenceChange: ((Bool) -> Void)?
+    public var onManualQuestionRequested: ((String) -> Void)?
     
     public var isAuthenticated: Bool {
         authManager.isAuthenticated
@@ -102,9 +130,11 @@ public final class AppState: ObservableObject {
     // Hearing State
     @Published public var isListening: Bool = false
     @Published public var isPaused: Bool = false
+    @Published public var sessionStartedAt: Date? = nil
     @Published public var audioSource: AudioSourceType {
         didSet {
-            defaults.set(audioSource.rawValue, forKey: "mycluely_audio_source")
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(audioSource.rawValue, baseKey: "mycluely_audio_source")
             if audioSource != oldValue {
                 onSessionConfigurationChange?()
                 notifySettingsChanged()
@@ -118,7 +148,8 @@ public final class AppState: ObservableObject {
     // Answering Engine Mode & Provider
     @Published public var aiProvider: AIProvider {
         didSet {
-            defaults.set(aiProvider.rawValue, forKey: "mycluely_ai_provider")
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(aiProvider.rawValue, baseKey: "mycluely_ai_provider")
             if aiProvider != oldValue {
                 handleProviderChange(aiProvider)
                 notifySettingsChanged()
@@ -127,7 +158,8 @@ public final class AppState: ObservableObject {
     }
     @Published public var answeringMode: AnsweringMode {
         didSet {
-            defaults.set(answeringMode.rawValue, forKey: "mycluely_answering_mode")
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(answeringMode.rawValue, baseKey: "mycluely_answering_mode")
             if answeringMode != oldValue {
                 handleModeChange(answeringMode)
                 notifySettingsChanged()
@@ -136,7 +168,8 @@ public final class AppState: ObservableObject {
     }
     @Published public var speakAnswersAloud: Bool {
         didSet {
-            defaults.set(speakAnswersAloud, forKey: "mycluely_speak_answers_aloud")
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(speakAnswersAloud, baseKey: "mycluely_speak_answers_aloud")
             if speakAnswersAloud != oldValue {
                 onSpeechPreferenceChange?(speakAnswersAloud)
                 notifySettingsChanged()
@@ -154,6 +187,35 @@ public final class AppState: ObservableObject {
     @Published public var isPillMode: Bool = false
     @Published public var showSettings: Bool = false
     @Published public var showHistory: Bool = false
+    @Published public var hudAnchorPosition: HUDAnchorPosition {
+        didSet {
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(hudAnchorPosition.rawValue, baseKey: "mycluely_hud_anchor_position")
+        }
+    }
+    @Published public var hudBackdropOpacity: Double {
+        didSet {
+            let clamped = min(0.98, max(0.40, hudBackdropOpacity))
+            if hudBackdropOpacity != clamped {
+                hudBackdropOpacity = clamped
+                return
+            }
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(clamped, baseKey: "mycluely_hud_backdrop_opacity")
+        }
+    }
+    @Published public var hudShowInAllSpaces: Bool {
+        didSet {
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(hudShowInAllSpaces, baseKey: "mycluely_hud_show_all_spaces")
+        }
+    }
+    @Published public var hudExcludeFromScreenShare: Bool {
+        didSet {
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(hudExcludeFromScreenShare, baseKey: "mycluely_hud_exclude_screen_share")
+        }
+    }
     
     // Configuration
     @Published public var apiKey: String {
@@ -215,7 +277,8 @@ public final class AppState: ObservableObject {
     }
     @Published public var geminiLiveModel: String {
         didSet {
-            defaults.set(geminiLiveModel, forKey: "mycluely_gemini_live_model")
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(geminiLiveModel, baseKey: "mycluely_gemini_live_model")
             if geminiLiveModel != oldValue {
                 onSessionConfigurationChange?()
                 notifySettingsChanged()
@@ -224,7 +287,8 @@ public final class AppState: ObservableObject {
     }
     @Published public var modelName: String {
         didSet {
-            defaults.set(modelName, forKey: "mycluely_model_name")
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(modelName, baseKey: "mycluely_model_name")
             if modelName != oldValue {
                 onSessionConfigurationChange?()
                 notifySettingsChanged()
@@ -233,7 +297,8 @@ public final class AppState: ObservableObject {
     }
     @Published public var openAIModelName: String {
         didSet {
-            defaults.set(openAIModelName, forKey: "mycluely_openai_model_name")
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(openAIModelName, baseKey: "mycluely_openai_model_name")
             if openAIModelName != oldValue {
                 onSessionConfigurationChange?()
                 notifySettingsChanged()
@@ -242,7 +307,8 @@ public final class AppState: ObservableObject {
     }
     @Published public var openRouterModelName: String {
         didSet {
-            defaults.set(openRouterModelName, forKey: "mycluely_openrouter_model_name")
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(openRouterModelName, baseKey: "mycluely_openrouter_model_name")
             if openRouterModelName != oldValue {
                 onSessionConfigurationChange?()
                 notifySettingsChanged()
@@ -251,47 +317,122 @@ public final class AppState: ObservableObject {
     }
     @Published public var autoAnswer: Bool {
         didSet {
-            defaults.set(autoAnswer, forKey: "mycluely_auto_answer")
+            guard !isLoadingAccountPreferences else { return }
+            persistPreference(autoAnswer, baseKey: "mycluely_auto_answer")
             if autoAnswer != oldValue {
                 notifySettingsChanged()
             }
         }
     }
-    
-    public convenience init() {
-        self.init(authManager: .shared, defaults: .standard)
+
+    private struct ResolvedPreferences {
+        var audioSource: AudioSourceType = .microphone
+        var aiProvider: AIProvider = .gemini
+        var answeringMode: AnsweringMode = .liveStreaming
+        var speakAnswersAloud: Bool = false
+        var hudAnchorPosition: HUDAnchorPosition = .topRight
+        var hudBackdropOpacity: Double = 0.88
+        var hudShowInAllSpaces: Bool = true
+        var hudExcludeFromScreenShare: Bool = true
+        var geminiLiveModel: String = "gemini-4-live"
+        var modelName: String = "gemini-3.8-flash"
+        var openAIModelName: String = "gpt-live-1.1"
+        var openRouterModelName: String = "openrouter/auto"
+        var autoAnswer: Bool = true
     }
 
-    public init(authManager: AuthManager, defaults: UserDefaults = .standard) {
-        self.authManager = authManager
-        self.defaults = defaults
-        self.presentationSessionID = authManager.isAuthenticated ? authManager.sessionID : nil
-        let storedProvider = defaults.string(forKey: "mycluely_ai_provider")
-        let storedKey = authManager.currentUser?.geminiApiKey ?? ""
-        let storedOpenAIKey = authManager.currentUser?.openaiApiKey ?? ""
-        let storedOpenRouterKey = authManager.currentUser?.openRouterApiKey ?? ""
+    private static let preferenceBaseKeys: [String] = [
+        "mycluely_audio_source",
+        "mycluely_ai_provider",
+        "mycluely_answering_mode",
+        "mycluely_speak_answers_aloud",
+        "mycluely_hud_anchor_position",
+        "mycluely_hud_backdrop_opacity",
+        "mycluely_hud_show_all_spaces",
+        "mycluely_hud_exclude_screen_share",
+        "mycluely_gemini_live_model",
+        "mycluely_model_name",
+        "mycluely_openai_model_name",
+        "mycluely_openrouter_model_name",
+        "mycluely_auto_answer"
+    ]
 
-        // Gemini Live Model (gemini-3.8-live or gemini-3.8-live-extended-thinking)
-        let storedGeminiLive = defaults.string(forKey: "mycluely_gemini_live_model") ?? "gemini-3.8-live"
-        let effectiveGeminiLive: String
-        if storedGeminiLive.contains("3.1") || storedGeminiLive.contains("2.0") || storedGeminiLive.isEmpty {
-            effectiveGeminiLive = "gemini-3.8-live"
-        } else {
-            effectiveGeminiLive = storedGeminiLive
+    private static let legacyAudioHUDKeys: [String] = [
+        "audiohud_model_name",
+        "audiohud_auto_answer",
+        "audiohud_audio_source",
+        "audiohud_answering_mode",
+        "audiohud_speak_answers_aloud"
+    ]
+
+    private static let legacyOwnerScopeKey = "mycluely_legacy_prefs_owner_scope_v1"
+
+    public static func preferenceScope(forEmail email: String) -> String {
+        let normalized = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func scopedPreferenceKey(_ baseKey: String, scope: String) -> String {
+        "mycluely_acct_\(scope)_\(baseKey)"
+    }
+
+    private func persistPreference(_ value: Any, baseKey: String) {
+        guard let scope = activePreferenceScope else { return }
+        defaults.set(value, forKey: Self.scopedPreferenceKey(baseKey, scope: scope))
+    }
+
+    private static func readPreferences(forEmail email: String?, defaults: UserDefaults) -> ResolvedPreferences {
+        guard let email = email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else {
+            return ResolvedPreferences()
+        }
+        let scope = preferenceScope(forEmail: email)
+        let claimedOwner = defaults.string(forKey: legacyOwnerScopeKey)
+        let hasLegacyKeys = preferenceBaseKeys.contains { defaults.object(forKey: $0) != nil }
+            || legacyAudioHUDKeys.contains { defaults.object(forKey: $0) != nil }
+        let allowLegacyFallback = (claimedOwner == nil && hasLegacyKeys) || claimedOwner == scope
+        if claimedOwner == nil && hasLegacyKeys {
+            defaults.set(scope, forKey: legacyOwnerScopeKey)
         }
 
-        // Gemini 3.8 Series Catalog REST Model (default gemini-3.8-flash)
-        let storedModel = defaults.string(forKey: "mycluely_model_name")
-            ?? defaults.string(forKey: "audiohud_model_name") ?? "gemini-3.8-flash"
-        let effectiveModel: String
-        if storedModel.contains("2.5") || storedModel.contains("3.1") || storedModel.isEmpty {
-            effectiveModel = "gemini-3.8-flash"
-        } else {
-            effectiveModel = storedModel
+        func stringValue(_ baseKey: String, legacyKey: String? = nil) -> String? {
+            if let scoped = defaults.string(forKey: scopedPreferenceKey(baseKey, scope: scope)) {
+                return scoped
+            }
+            guard allowLegacyFallback else { return nil }
+            if let unscoped = defaults.string(forKey: baseKey) {
+                return unscoped
+            }
+            if let legacyKey {
+                return defaults.string(forKey: legacyKey)
+            }
+            return nil
         }
 
-        // OpenAI Model (default gpt-live-1.1, realtime gpt-realtime-2.1)
-        let storedOpenAIModel = defaults.string(forKey: "mycluely_openai_model_name") ?? "gpt-live-1.1"
+        func objectValue(_ baseKey: String, legacyKey: String? = nil) -> Any? {
+            if let scoped = defaults.object(forKey: scopedPreferenceKey(baseKey, scope: scope)) {
+                return scoped
+            }
+            guard allowLegacyFallback else { return nil }
+            if let unscoped = defaults.object(forKey: baseKey) {
+                return unscoped
+            }
+            if let legacyKey {
+                return defaults.object(forKey: legacyKey)
+            }
+            return nil
+        }
+
+        let storedProvider = stringValue("mycluely_ai_provider")
+        let storedGeminiLive = stringValue("mycluely_gemini_live_model") ?? "gemini-4-live"
+        let effectiveGeminiLive = normalizeGeminiLiveModel(storedGeminiLive)
+
+        let storedModel = stringValue("mycluely_model_name", legacyKey: "audiohud_model_name") ?? "gemini-3.8-flash"
+        let effectiveModel: String = (storedModel.contains("2.5") || storedModel.contains("3.1") || storedModel.isEmpty)
+            ? "gemini-3.8-flash"
+            : storedModel
+
+        let storedOpenAIModel = stringValue("mycluely_openai_model_name") ?? "gpt-live-1.1"
         let effectiveOpenAIModel: String
         if storedOpenAIModel == "gpt-realtime" || storedOpenAIModel.contains("gpt-4o-realtime-preview") {
             effectiveOpenAIModel = "gpt-realtime-2.1"
@@ -304,20 +445,21 @@ public final class AppState: ObservableObject {
         } else {
             effectiveOpenAIModel = storedOpenAIModel
         }
-        
-        let storedOpenRouterModel = defaults.string(forKey: "mycluely_openrouter_model_name")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let storedOpenRouterModel = stringValue("mycluely_openrouter_model_name")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let effectiveOpenRouterModel = storedOpenRouterModel.isEmpty ? "openrouter/auto" : storedOpenRouterModel
-        
-        let storedAuto = (defaults.object(forKey: "mycluely_auto_answer")
-            ?? defaults.object(forKey: "audiohud_auto_answer")) as? Bool ?? true
-        let storedSource = defaults.string(forKey: "mycluely_audio_source")
-            ?? defaults.string(forKey: "audiohud_audio_source")
-        let storedMode = defaults.string(forKey: "mycluely_answering_mode")
-            ?? defaults.string(forKey: "audiohud_answering_mode")
-        let storedSpeak = defaults.object(forKey: "mycluely_speak_answers_aloud") as? Bool
-            ?? defaults.bool(forKey: "audiohud_speak_answers_aloud")
-        
-        self.aiProvider = storedProvider.flatMap { stored in
+
+        let storedAuto = objectValue("mycluely_auto_answer", legacyKey: "audiohud_auto_answer") as? Bool ?? true
+        let storedSource = stringValue("mycluely_audio_source", legacyKey: "audiohud_audio_source")
+        let storedMode = stringValue("mycluely_answering_mode", legacyKey: "audiohud_answering_mode")
+        let storedSpeak = objectValue("mycluely_speak_answers_aloud", legacyKey: "audiohud_speak_answers_aloud") as? Bool ?? false
+
+        let storedHUDAnchor = stringValue("mycluely_hud_anchor_position")
+        let storedHUDOpacity = objectValue("mycluely_hud_backdrop_opacity") as? Double ?? 0.88
+        let storedHUDAllSpaces = objectValue("mycluely_hud_show_all_spaces") as? Bool ?? true
+        let storedHUDStealth = objectValue("mycluely_hud_exclude_screen_share") as? Bool ?? true
+
+        let parsedProvider: AIProvider = storedProvider.flatMap { stored in
             if stored.caseInsensitiveCompare("openrouter") == .orderedSame {
                 return .openRouter
             }
@@ -326,19 +468,108 @@ public final class AppState: ObservableObject {
             }
             return AIProvider(rawValue: stored)
         } ?? .gemini
+
+        return ResolvedPreferences(
+            audioSource: storedSource.flatMap { AudioSourceType(rawValue: $0) } ?? .microphone,
+            aiProvider: parsedProvider,
+            answeringMode: storedMode.flatMap { AnsweringMode(rawValue: $0) } ?? .liveStreaming,
+            speakAnswersAloud: storedSpeak,
+            hudAnchorPosition: storedHUDAnchor.flatMap { HUDAnchorPosition(rawValue: $0) } ?? .topRight,
+            hudBackdropOpacity: min(0.98, max(0.40, storedHUDOpacity)),
+            hudShowInAllSpaces: storedHUDAllSpaces,
+            hudExcludeFromScreenShare: storedHUDStealth,
+            geminiLiveModel: effectiveGeminiLive,
+            modelName: effectiveModel,
+            openAIModelName: effectiveOpenAIModel,
+            openRouterModelName: effectiveOpenRouterModel,
+            autoAnswer: storedAuto
+        )
+    }
+
+    private func applyLoadedPreferences(_ prefs: ResolvedPreferences) {
+        let previous = isLoadingAccountPreferences
+        isLoadingAccountPreferences = true
+        defer { isLoadingAccountPreferences = previous }
+
+        hudAnchorPosition = prefs.hudAnchorPosition
+        hudBackdropOpacity = prefs.hudBackdropOpacity
+        hudShowInAllSpaces = prefs.hudShowInAllSpaces
+        hudExcludeFromScreenShare = prefs.hudExcludeFromScreenShare
+        aiProvider = prefs.aiProvider
+        geminiLiveModel = prefs.geminiLiveModel
+        modelName = prefs.modelName
+        openAIModelName = prefs.openAIModelName
+        openRouterModelName = prefs.openRouterModelName
+        autoAnswer = prefs.autoAnswer
+        audioSource = prefs.audioSource
+        answeringMode = prefs.answeringMode
+        speakAnswersAloud = prefs.speakAnswersAloud
+    }
+
+    public func clearScopedPreferences(forEmail email: String) {
+        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let scope = Self.preferenceScope(forEmail: trimmed)
+        for baseKey in Self.preferenceBaseKeys {
+            defaults.removeObject(forKey: Self.scopedPreferenceKey(baseKey, scope: scope))
+        }
+        if defaults.string(forKey: Self.legacyOwnerScopeKey) == scope {
+            for baseKey in Self.preferenceBaseKeys {
+                defaults.removeObject(forKey: baseKey)
+            }
+            for legacyKey in Self.legacyAudioHUDKeys {
+                defaults.removeObject(forKey: legacyKey)
+            }
+            defaults.removeObject(forKey: Self.legacyOwnerScopeKey)
+        }
+    }
+
+    public func savedSyncedSettings(forEmail email: String) -> SyncedUserSettings {
+        let prefs = Self.readPreferences(forEmail: email, defaults: defaults)
+        return SyncedUserSettings(
+            audioSource: prefs.audioSource.rawValue,
+            aiProvider: prefs.aiProvider.rawValue,
+            answeringMode: prefs.answeringMode.rawValue,
+            geminiLiveModel: prefs.geminiLiveModel,
+            modelName: prefs.modelName,
+            openAIModelName: prefs.openAIModelName,
+            openRouterModelName: prefs.openRouterModelName,
+            autoAnswer: prefs.autoAnswer,
+            speakAnswersAloud: prefs.speakAnswersAloud
+        )
+    }
+    
+    public convenience init() {
+        self.init(authManager: .shared, defaults: .standard)
+    }
+
+    public init(authManager: AuthManager, defaults: UserDefaults = .standard) {
+        self.authManager = authManager
+        self.defaults = defaults
+        self.presentationSessionID = authManager.isAuthenticated ? authManager.sessionID : nil
+        let initialEmail = authManager.isAuthenticated ? authManager.currentUser?.email : nil
+        self.activePreferenceScope = initialEmail.map(Self.preferenceScope(forEmail:))
+        let prefs = Self.readPreferences(forEmail: initialEmail, defaults: defaults)
+        let storedKey = authManager.currentUser?.geminiApiKey ?? ""
+        let storedOpenAIKey = authManager.currentUser?.openaiApiKey ?? ""
+        let storedOpenRouterKey = authManager.currentUser?.openRouterApiKey ?? ""
+
+        self.hudAnchorPosition = prefs.hudAnchorPosition
+        self.hudBackdropOpacity = prefs.hudBackdropOpacity
+        self.hudShowInAllSpaces = prefs.hudShowInAllSpaces
+        self.hudExcludeFromScreenShare = prefs.hudExcludeFromScreenShare
+        self.aiProvider = prefs.aiProvider
         self.apiKey = storedKey
         self.openAIApiKey = storedOpenAIKey
         self.openRouterApiKey = storedOpenRouterKey
-        self.geminiLiveModel = effectiveGeminiLive
-        self.modelName = effectiveModel
-        self.openAIModelName = effectiveOpenAIModel
-        self.openRouterModelName = effectiveOpenRouterModel
-        self.autoAnswer = storedAuto
-        // Default to Microphone
-        self.audioSource = storedSource.flatMap { AudioSourceType(rawValue: $0) } ?? .microphone
-        // Default to 24/7 Cloud Live Streaming
-        self.answeringMode = storedMode.flatMap { AnsweringMode(rawValue: $0) } ?? .liveStreaming
-        self.speakAnswersAloud = storedSpeak
+        self.geminiLiveModel = prefs.geminiLiveModel
+        self.modelName = prefs.modelName
+        self.openAIModelName = prefs.openAIModelName
+        self.openRouterModelName = prefs.openRouterModelName
+        self.autoAnswer = prefs.autoAnswer
+        self.audioSource = prefs.audioSource
+        self.answeringMode = prefs.answeringMode
+        self.speakAnswersAloud = prefs.speakAnswersAloud
         authManager.bindAppState(self)
         
         // Forward AuthManager updates to trigger UI refresh
@@ -363,7 +594,10 @@ public final class AppState: ObservableObject {
         guard presentationSessionID != owner else { return false }
         presentationSessionID = owner
         if !isSigningOut { onSessionStopRequested?() }
+        let activeEmail = manager.isAuthenticated ? manager.currentUser?.email : nil
+        activePreferenceScope = activeEmail.map(Self.preferenceScope(forEmail:))
         clearAccountPresentation()
+        applyLoadedPreferences(Self.readPreferences(forEmail: activeEmail, defaults: defaults))
         hydrateAccountKeys(from: manager.currentUser)
         return true
     }
@@ -400,7 +634,21 @@ public final class AppState: ObservableObject {
         defer { isSigningOut = false }
         authManager.signOut()
         presentationSessionID = nil
+        activePreferenceScope = nil
         clearAccountPresentation()
+        applyLoadedPreferences(ResolvedPreferences())
+        hydrateAccountKeys(from: nil)
+    }
+
+    public func signOutAsync() async {
+        onSessionStopRequested?()
+        isSigningOut = true
+        defer { isSigningOut = false }
+        await authManager.signOutAsync()
+        presentationSessionID = nil
+        activePreferenceScope = nil
+        clearAccountPresentation()
+        applyLoadedPreferences(ResolvedPreferences())
         hydrateAccountKeys(from: nil)
     }
 
@@ -408,9 +656,13 @@ public final class AppState: ObservableObject {
         onSessionStopRequested?()
         isSigningOut = true
         defer { isSigningOut = false }
+        let deletedEmail = authManager.currentUser?.email
         try authManager.deleteCurrentAccount()
+        if let deletedEmail { clearScopedPreferences(forEmail: deletedEmail) }
         presentationSessionID = nil
+        activePreferenceScope = nil
         clearAccountPresentation()
+        applyLoadedPreferences(ResolvedPreferences())
         hydrateAccountKeys(from: nil)
     }
 
@@ -418,10 +670,25 @@ public final class AppState: ObservableObject {
         onSessionStopRequested?()
         isSigningOut = true
         defer { isSigningOut = false }
+        let deletedEmail = authManager.currentUser?.email
         try await authManager.deleteCurrentAccountAsync()
+        if let deletedEmail { clearScopedPreferences(forEmail: deletedEmail) }
         presentationSessionID = nil
+        activePreferenceScope = nil
         clearAccountPresentation()
+        applyLoadedPreferences(ResolvedPreferences())
         hydrateAccountKeys(from: nil)
+    }
+
+    public static func normalizeGeminiLiveModel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty
+            || trimmed == "gemini-3.8-live"
+            || trimmed.contains("3.1")
+            || trimmed.contains("2.0") {
+            return "gemini-4-live"
+        }
+        return trimmed
     }
 
     public func currentSyncedSettings() -> SyncedUserSettings {
@@ -458,8 +725,11 @@ public final class AppState: ObservableObject {
         if let parsedMode = AnsweringMode(rawValue: settings.answeringMode), answeringMode != parsedMode {
             answeringMode = parsedMode
         }
-        if !settings.geminiLiveModel.isEmpty, geminiLiveModel != settings.geminiLiveModel {
-            geminiLiveModel = settings.geminiLiveModel
+        if !settings.geminiLiveModel.isEmpty {
+            let normalizedGeminiLive = Self.normalizeGeminiLiveModel(settings.geminiLiveModel)
+            if geminiLiveModel != normalizedGeminiLive {
+                geminiLiveModel = normalizedGeminiLive
+            }
         }
         if !settings.modelName.isEmpty, modelName != settings.modelName {
             modelName = settings.modelName
@@ -496,6 +766,7 @@ public final class AppState: ObservableObject {
         showHistory = false
         isListening = false
         isPaused = false
+        sessionStartedAt = nil
         liveStreamingStatus = "Inactive"
         audioLevel = 0
         permissionMessage = nil
@@ -545,5 +816,43 @@ public final class AppState: ObservableObject {
     
     public func clearHistory() {
         history.removeAll()
+    }
+
+    public func deleteHistoryItem(id: UUID) {
+        history.removeAll { $0.id == id }
+    }
+
+    public func toggleBookmark(for id: UUID) {
+        if let index = history.firstIndex(where: { $0.id == id }) {
+            history[index].isBookmarked.toggle()
+        }
+        if var active = activeQA, active.id == id {
+            active.isBookmarked.toggle()
+            activeQA = active
+        }
+    }
+
+    public func submitManualQuestion(_ rawQuestion: String) {
+        let trimmed = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isAuthenticated else { return }
+        if let handler = onManualQuestionRequested {
+            handler(trimmed)
+            return
+        }
+        if activeQA != nil {
+            dismissActiveQA()
+        }
+        let providerLabel: String = usesOpenRouterAnswers
+            ? AnswerService.providerDisplayLabel(for: openRouterModelName, backend: .openRouter)
+            : AnswerService.providerDisplayLabel(for: modelName, backend: .gemini)
+        let item = QAItem(
+            question: trimmed,
+            answer: "",
+            status: .generating,
+            providerLabel: providerLabel,
+            sourceLabel: "Manual Ask"
+        )
+        activeQA = item
+        AnswerService.shared.generateAnswer(for: item)
     }
 }

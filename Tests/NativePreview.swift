@@ -65,6 +65,12 @@ private final class NativePreviewDelegate: NSObject, NSApplicationDelegate {
             }
         }
         state.onSettingsRequested = { [weak self] in self?.windows.showSettingsWindow() }
+        state.onManualQuestionRequested = { [weak self] prompt in
+            guard let self else { return }
+            let item = QAItem(question: prompt, answer: "", status: .generating, providerLabel: "Gemini 4 Live", sourceLabel: "Manual Ask")
+            self.state.activeQA = item
+            self.generatePreviewAnswer(item)
+        }
         windows = AppWindowCoordinator(
             mainContent: { [weak self] in self?.mainView() ?? AnyView(EmptyView()) },
             settingsContent: { [weak self] in
@@ -84,6 +90,8 @@ private final class NativePreviewDelegate: NSObject, NSApplicationDelegate {
             try await snapshot(mainView(), size: NSSize(width: 1020, height: 720), name: "live-default", output: output)
             try await snapshot(mainView(), size: NSSize(width: 760, height: 520), name: "live-minimum", output: output)
             try await snapshot(mainView(destination: .recentAnswers), size: NSSize(width: 1020, height: 720), name: "recent-answers", output: output)
+            try await snapshot(mainView(destination: .floatingHUD), size: NSSize(width: 1020, height: 720), name: "floating-hud-view", output: output)
+            try await snapshot(mainView(destination: .settings), size: NSSize(width: 1020, height: 720), name: "main-settings", output: output)
             try await snapshot(AnyView(SettingsWindowView(appState: state, onClose: {})), size: NSSize(width: 420, height: 640), name: "settings", output: output)
             state.aiProvider = .openRouter
             try await snapshot(AnyView(SettingsWindowView(appState: state, onClose: {})), size: NSSize(width: 420, height: 640), name: "settings-openrouter", output: output)
@@ -101,7 +109,7 @@ private final class NativePreviewDelegate: NSObject, NSApplicationDelegate {
             try seedAccount()
             seedAnswers()
             windows.showMainWindow()
-            print("PASS: Native preview rendered live, minimum size, history, Settings, key setup, and sign-in.")
+            print("PASS: Native preview rendered live, minimum size, history, floating HUD view, main settings, Settings, HUD, key setup, and sign-in.")
             try Data("PASS\n".utf8).write(to: output.deletingLastPathComponent().appendingPathComponent("result.txt"), options: .atomic)
             if !CommandLine.arguments.contains("--interactive") { NSApp.terminate(nil) }
         }
@@ -118,11 +126,42 @@ private final class NativePreviewDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func seedAnswers() {
+        state.audioLevel = 0.55
+        state.sessionStartedAt = Date().addingTimeInterval(-134)
         state.liveTranscript = "We need one controller for the audio session. How can we stop pending work when the main window closes?"
-        state.activeQA = QAItem(question: "How does this app stop audio safely?", answer: "One session controller owns the audio pipeline. Stop invalidates queued work before cleanup. Both interfaces use the same session.", status: .completed)
+        state.activeQA = QAItem(
+            question: "How does this app stop audio safely?",
+            answer: "One session controller owns the audio pipeline. Stop invalidates queued work before cleanup. Both interfaces use the same session.",
+            status: .completed,
+            providerLabel: "Gemini 4 Live",
+            sourceLabel: "System + Mic"
+        )
         state.history = [
-            QAItem(question: "What happens when I close the main window?", answer: "Audio capture stops. The app remains available in the Dock. Reopening the window does not start audio.", status: .completed),
-            QAItem(question: "Can I use the floating HUD?", answer: "The compact HUD provides access to the shared listening session while you work in another app.", status: .completed)
+            QAItem(
+                question: "What happens when I close the main window?",
+                answer: """
+Audio capture stops and pending requests are invalidated via the session epoch. The app remains available in the Dock, and reopening the window does not restart capture.
+
+```swift
+func stopSession() {
+    epoch.invalidate()
+    audioManager.stopCapture()
+    sessionController.stop()
+}
+```
+""",
+                status: .completed,
+                isBookmarked: true,
+                providerLabel: "Gemini 4 Live",
+                sourceLabel: "System + Mic"
+            ),
+            QAItem(
+                question: "Can I use the floating HUD?",
+                answer: "The compact HUD provides access to the shared listening session while you work in another app.",
+                status: .completed,
+                providerLabel: "Gemini 3.8 Flash",
+                sourceLabel: "Microphone"
+            )
         ]
     }
 
@@ -154,9 +193,9 @@ private final class NativePreviewDelegate: NSObject, NSApplicationDelegate {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "Preview: " + name
-        let scheme: ColorScheme = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
-        window.appearance = NSApp.effectiveAppearance
-        let host = NSHostingView(rootView: content.environment(\.colorScheme, scheme).environment(\.controlActiveState, .active))
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = NSColor(srgbRed: 17.0 / 255.0, green: 19.0 / 255.0, blue: 24.0 / 255.0, alpha: 1.0)
+        let host = NSHostingView(rootView: content.environment(\.colorScheme, .dark).environment(\.controlActiveState, .active))
         host.sizingOptions = []
         window.contentView = host
         window.makeKeyAndOrderFront(nil)

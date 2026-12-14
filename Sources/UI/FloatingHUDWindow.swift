@@ -7,12 +7,12 @@ public final class FloatingHUDWindow: NSPanel {
     public static weak var shared: FloatingHUDWindow?
     private var hostingController: NSHostingController<FloatingHUDView>?
     private var measurementController: NSHostingController<FloatingHUDView>?
-    private var stateObservation: AnyCancellable?
-    private var sessionObservation: AnyCancellable?
+    private var subscriptions = Set<AnyCancellable>()
     private var sizeObservation: NSKeyValueObservation?
     private var appState: AppState?
     private var onGenerateAnswer: ((QAItem) -> Void)?
     private var bodyViewportHeight: CGFloat?
+    private var lastAppliedAnchor: HUDAnchorPosition?
     private var isMeasuring = false
     private var measurementScheduled = false
     
@@ -42,9 +42,12 @@ public final class FloatingHUDWindow: NSPanel {
         
         self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
+        self.appearance = NSAppearance(named: .darkAqua)
         self.isFloatingPanel = true
         self.level = .floating
-        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        self.collectionBehavior = appState.hudShowInAllSpaces ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.moveToActiveSpace]
+        self.sharingType = appState.hudExcludeFromScreenShare ? .none : .readOnly
+        self.lastAppliedAnchor = appState.hudAnchorPosition
         self.isMovableByWindowBackground = true
         self.backgroundColor = .clear
         self.isOpaque = false
@@ -71,16 +74,54 @@ public final class FloatingHUDWindow: NSPanel {
         
         positionOnScreen()
         resizeToFitContent(animated: false)
-        stateObservation = appState.objectWillChange.sink { [weak self] _ in
-            self?.scheduleMeasurement()
-        }
-        sessionObservation = ListeningSessionController.shared.objectWillChange.sink { [weak self] _ in
-            self?.scheduleMeasurement()
-        }
+        observeWindowBehavior(appState: appState)
+        observeLayoutChanges(appState: appState)
         sizeObservation = controller.observe(\.preferredContentSize, options: [.old, .new]) { [weak self] _, change in
             guard change.newValue != change.oldValue else { return }
             Task { @MainActor in self?.scheduleMeasurement() }
         }
+    }
+
+    private func observeWindowBehavior(appState: AppState) {
+        Publishers.Merge3(
+            appState.$hudAnchorPosition.dropFirst().map { _ in () },
+            appState.$hudShowInAllSpaces.dropFirst().map { _ in () },
+            appState.$hudExcludeFromScreenShare.dropFirst().map { _ in () }
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            self?.syncWindowBehavior()
+        }
+        .store(in: &subscriptions)
+    }
+
+    private func observeLayoutChanges(appState: AppState) {
+        // Explicitly omit `audioLevel` so 20 Hz RMS meter ticks never trigger NSPanel layout passes.
+        let layoutPublishers: [AnyPublisher<Void, Never>] = [
+            appState.$isPillMode.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$activeQA.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$liveTranscript.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$showHistory.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$history.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$permissionMessage.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$audioSource.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$answeringMode.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$aiProvider.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$apiKey.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$openAIApiKey.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$openRouterApiKey.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$isListening.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.$isPaused.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.authManager.$isAuthenticated.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.authManager.$showGoogleSheet.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            appState.authManager.$errorMessage.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            ListeningSessionController.shared.$phase.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        ]
+        Publishers.MergeMany(layoutPublishers)
+            .sink { [weak self] _ in
+                self?.scheduleMeasurement()
+            }
+            .store(in: &subscriptions)
     }
 
     private func scheduleMeasurement() {
@@ -130,19 +171,48 @@ public final class FloatingHUDWindow: NSPanel {
         return false
     }
     
+    private func syncWindowBehavior() {
+        guard let appState else { return }
+        let desiredSharing: NSWindow.SharingType = appState.hudExcludeFromScreenShare ? .none : .readOnly
+        if self.sharingType != desiredSharing {
+            self.sharingType = desiredSharing
+        }
+        let desiredBehavior: NSWindow.CollectionBehavior = appState.hudShowInAllSpaces
+            ? [.canJoinAllSpaces, .fullScreenAuxiliary]
+            : [.moveToActiveSpace]
+        if self.collectionBehavior != desiredBehavior {
+            self.collectionBehavior = desiredBehavior
+        }
+        if lastAppliedAnchor != appState.hudAnchorPosition {
+            lastAppliedAnchor = appState.hudAnchorPosition
+            if appState.hudAnchorPosition != .floatingFree {
+                positionOnScreen()
+            }
+        }
+    }
+
+    private var targetScreen: NSScreen? {
+        self.screen ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
     public func positionOnScreen() {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = targetScreen else { return }
         let screenRect = screen.visibleFrame
         
         let width = self.frame.width
         let height = self.frame.height
         let padding: CGFloat = 24
         
-        // Position at top-right corner by default
-        let x = screenRect.maxX - width - padding
+        let x: CGFloat
+        switch appState?.hudAnchorPosition ?? .topRight {
+        case .topRight, .floatingFree:
+            x = screenRect.maxX - width - padding
+        case .topCenter:
+            x = screenRect.midX - (width / 2)
+        }
         let y = screenRect.maxY - height - padding
         
-        self.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        self.setFrame(clampedFrame(NSRect(x: x, y: y, width: width, height: height), within: screenRect), display: true)
     }
     
     public func updateHeight(_ height: CGFloat, animated: Bool = true) {
@@ -155,10 +225,35 @@ public final class FloatingHUDWindow: NSPanel {
         let targetWidth = width == Theme.pillHUDWidth ? Theme.pillHUDWidth : Theme.fullHUDWidth
         guard abs(currentFrame.height - targetHeight) > 1 || currentFrame.width != targetWidth else { return }
         
-        let newX = currentFrame.maxX - targetWidth
+        let newX: CGFloat
+        switch appState?.hudAnchorPosition ?? .topRight {
+        case .topRight:
+            newX = currentFrame.maxX - targetWidth
+        case .topCenter:
+            newX = currentFrame.midX - (targetWidth / 2)
+        case .floatingFree:
+            newX = currentFrame.minX
+        }
         let newY = currentFrame.maxY - targetHeight
-        let newFrame = NSRect(x: newX, y: newY, width: targetWidth, height: targetHeight)
+        var newFrame = NSRect(x: newX, y: newY, width: targetWidth, height: targetHeight)
+        if let screenRect = targetScreen?.visibleFrame {
+            newFrame = clampedFrame(newFrame, within: screenRect)
+        }
         self.setFrame(newFrame, display: true, animate: animated)
+    }
+
+    private func clampedFrame(_ frame: NSRect, within visible: NSRect) -> NSRect {
+        let margin: CGFloat = 8
+        let minX = visible.minX + margin
+        let maxX = max(minX, visible.maxX - frame.width - margin)
+        let minY = visible.minY + margin
+        let maxY = max(minY, visible.maxY - frame.height - margin)
+        return NSRect(
+            x: min(max(frame.origin.x, minX), maxX),
+            y: min(max(frame.origin.y, minY), maxY),
+            width: frame.width,
+            height: frame.height
+        )
     }
     
     public func minimizeWindow() {
@@ -170,8 +265,14 @@ public final class FloatingHUDWindow: NSPanel {
             self.minimizeWindow()
         } else {
             resizeToFitContent(animated: false)
-            NSApp.activate(ignoringOtherApps: true)
-            self.makeKeyAndOrderFront(nil)
+            let needsInteractiveForm = appState.map { !$0.isAuthenticated || $0.needsSessionAPIKey } ?? false
+            if needsInteractiveForm {
+                NSApp.activate(ignoringOtherApps: true)
+                self.makeKeyAndOrderFront(nil)
+            } else {
+                // Non-activating HUD stays above active calls/IDEs without stealing keyboard focus.
+                self.orderFrontRegardless()
+            }
         }
     }
 }

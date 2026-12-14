@@ -151,6 +151,20 @@ public struct SyncedUserSettings: Codable, Equatable, Sendable {
     public var speakAnswersAloud: Bool
     public var updatedAt: Date
 
+    public static var defaults: SyncedUserSettings {
+        SyncedUserSettings(
+            audioSource: AudioSourceType.microphone.rawValue,
+            aiProvider: AIProvider.gemini.rawValue,
+            answeringMode: AnsweringMode.liveStreaming.rawValue,
+            geminiLiveModel: "gemini-4-live",
+            modelName: "gemini-3.8-flash",
+            openAIModelName: "gpt-live-1.1",
+            openRouterModelName: "openrouter/auto",
+            autoAnswer: true,
+            speakAnswersAloud: false
+        )
+    }
+
     public init(
         audioSource: String,
         aiProvider: String,
@@ -326,12 +340,21 @@ public protocol FirebaseBackendClient: Sendable {
 
 // MARK: - Firebase REST Backend Implementation
 
-public final class FirebaseRESTBackendService: FirebaseBackendClient {
+public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked Sendable {
     public let config: FirebaseConfig
     public var projectId: String { config.projectId }
+    private let urlSession: URLSession
 
     public init(config: FirebaseConfig) {
         self.config = config
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = 15.0
+        sessionConfig.timeoutIntervalForResource = 30.0
+        self.urlSession = URLSession(configuration: sessionConfig)
+    }
+
+    deinit {
+        urlSession.invalidateAndCancel()
     }
 
     public static func fromDefaultConfig() -> FirebaseRESTBackendService? {
@@ -691,10 +714,8 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient {
     private struct EmptyPayload: Decodable {}
 
     private func performRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.invalidateAndCancel() }
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await urlSession.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw AuthError.backendError("Received a non-HTTP response from Firebase.")
             }
@@ -848,7 +869,7 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient {
                 audioSource: Self.stringField("audioSource", in: settingsFields) ?? AudioSourceType.microphone.rawValue,
                 aiProvider: Self.stringField("aiProvider", in: settingsFields) ?? AIProvider.gemini.rawValue,
                 answeringMode: Self.stringField("answeringMode", in: settingsFields) ?? AnsweringMode.liveStreaming.rawValue,
-                geminiLiveModel: Self.stringField("geminiLiveModel", in: settingsFields) ?? "gemini-3.8-live",
+                geminiLiveModel: Self.stringField("geminiLiveModel", in: settingsFields) ?? "gemini-4-live",
                 modelName: Self.stringField("modelName", in: settingsFields) ?? "gemini-3.8-flash",
                 openAIModelName: Self.stringField("openAIModelName", in: settingsFields) ?? "gpt-live-1.1",
                 openRouterModelName: Self.stringField("openRouterModelName", in: settingsFields) ?? "openrouter/auto",

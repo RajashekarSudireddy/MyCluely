@@ -1,46 +1,35 @@
-# MyCluely Companion Web Portal (`landing-page/`)
+# MyCluely Web Portal
 
-Next.js 16 + React 19 + Tailwind CSS v4 marketing and technical showcase for **MyCluely**, the native Swift 6 macOS 14+ AI speech workspace and optional Floating HUD located in the parent repository.
+Static marketing and architecture portal for **MyCluely** (macOS 14.0+ / Swift 6), built with Next.js 16 (`output: "export"`), React 19, and the `design-taste-frontend` (`tasteskill 2.5.1`) component system.
 
-## Alignment with Native App Specifications
+## Architecture & Visual System
 
-All copy, architecture layers, keyboard shortcuts, and model catalogs in `src/` mirror the production Swift sources documented in `../AGENTS.md` and `../ARCHITECTURE.md`:
+- **Static HTML Pipeline:** `next build --webpack && node scripts/finalize-export.mjs` renders React Server Components (`src/app/`) into `out/index.html`, `out/privacy.html`, and `out/terms.html`, strips React runtime hydration payloads so `public/assets/system.js`, `motion.js`, `layout.js`, and `diagrams/mount.js` run cleanly, and syncs kit stylesheets and `:root` tokens.
+- **Dealt Visual Contract:** `forest-pale-lime` dark theme (`#0f1f10` base, `#162a17` surface, `#c6f19d` accent), `Instrument Sans` + `DM Mono` (`instrument` pairing), `sharp` radii, `sky` lit ground, and `tonal` buttons.
+- **Page Sections (`src/components/`):**
+  1. `Navbar.tsx` + `Hero.tsx` — `hero--centred` layout with `gradient-mesh` WebGL backdrop and a live dark Floating HUD preview (`440 pt`, `NSWindow.SharingType.none`, `Cmd+Shift+H`, `Cmd+Shift+P`).
+  2. `WorkspaceApp.tsx` — Two-pane `.app.ui` workspace (`Live Session`, `Recent Answers`, `Floating HUD`, `Settings`) reflecting the `1020x720` AppKit window (`close` stops capture; `minimize` preserves active listening).
+  3. `Features.tsx` — Four `features-2x2` cards covering 16 kHz unity-gain mixing (`4,800`-frame buffer, `180 ms` mic-stall drain), the non-activating Floating HUD (`440 pt` / `340x52 pt` Pill), Zero macOS Keychain storage (`Security.framework` unlinked, Cloud Firestore `mycluely-store` AES-GCM-256 + `HKDF-SHA256`, RAM-only secrets), and a pulsing `lanes` provider routing diagram.
+  4. `StatementMoment.tsx` — Scroll-scrubbed `letters-assemble` statement (`No Keychain prompts`) on `.bg-dusk`.
+  5. `BuildArchitecture.tsx` — Split `swiftc` build card (`~4.4 MB` `.app`, `1.7 MB` `.zip`, `9` offline security/unit suites, `420x640` `Cmd+,` Settings) paired with an animated `terminal-run` panel (`./Scripts/check.sh`).
+  6. `ModesPricing.tsx` — Three BYOK provider mode cards: **Local STT + REST** (`SFSpeechRecognizer` `1.1s` debounce + `gemini-3.8-flash` → `flash-lite` → `pro`), **Cloud Live Streaming** (`gemini-4-live` → `gemini-3.8-live` fallback, `gemini-3.8-live-extended-thinking` 2,048-token budget, `gpt-live-1.1` → `gpt-realtime-2.1`), and **OpenRouter Multi-Model** (`openrouter/auto`, `anthropic/claude-3.7-sonnet`, `openai/gpt-4.1-mini`, `openrouter/auto:online`, `perplexity/sonar-pro`, `perplexity/sonar`).
+  7. `FAQ.tsx` + `Footer.tsx` — Open `.faq` split on `.bg-band.bg-bleed` (no accordions) followed by `footer--dark` (`close--type` CTA + `privacy.html` and `terms.html`).
 
-- **Windows & Shortcuts**: Resizable Main Workspace (`1020×720` default, `760×520` min), standalone scrollable Settings window (`420×640`, `⌘,`), optional non-activating Floating HUD (`440pt` full / `340pt` pill), and Carbon global hotkeys (`⌘⇧H` HUD toggle, `⌘⇧P` pause/resume).
-- **Authentication & Vault**: Local PBKDF2-HMAC-SHA256 (600,000 iterations) and Google OAuth 2.0 PKCE accounts with per-account BYOK API keys isolated in Apple Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
-- **AI Engines & Audio**: Gemini 3.8 Live (`gemini-3.8-live` and `gemini-3.8-live-extended-thinking` with 2,048-token budget), OpenAI Live (`gpt-live-1.1` with automatic `gpt-realtime-2.1` fallback), on-device Apple `SFSpeechRecognizer` with cascading Gemini 3.8 REST (`gemini-3.8-flash` -> `flash-lite` -> `pro`), and real-time 1.0x `AVAudioEngine` + `ScreenCaptureKit` audio mixing.
-- **Packaging**: Direct `swiftc` CLI compilation into a `~4.4 MB` Hardened Runtime signed `build/MyCluely.app` (`1.7 MB` `build/MyCluely.zip`), with zero Electron.
+## Development & Verification
 
-## Page Sections & Anchors
-
-| Section ID | Component | Purpose |
-|---|---|---|
-| `#top` | `src/app/page.tsx` + `src/components/Hero.tsx` | Hero overview, interactive HUD preview card, and verified bundle metrics. |
-| `#features` | `src/components/Features.tsx` | Eight capability cards covering live engines, audio mixing, windows, and vault security. |
-| `#how-it-works` | `src/components/HowItWorks.tsx` | Four-step local build, authentication, Keychain BYOK setup, and session workflow. |
-| `#architecture` | `src/components/Architecture.tsx` | Four-layer Swift 6 architecture diagram and native framework stack. |
-| `#pricing` | `src/components/Pricing.tsx` | Open-source MIT / BYOK operating modes (Local STT + REST, Cloud Live, Custom Fork). |
-| `#faq` | `src/components/FAQ.tsx` | Interactive accordion answering security, audio, windowing, and model questions. |
-| `#get-started` | `src/components/CTA.tsx` | Copyable `./Scripts/check.sh && ./Scripts/run.sh` quick-build terminal card. |
-
-## Local Development
-
-Install dependencies once when online, then start the development server (serves on port `3000` by default) or run a production build:
+Run from inside `landing-page/`:
 
 ```bash
-cd landing-page
-npm install
-npm run dev
-```
-
-```bash
-# Lint and production build check
+npm ci
 npm run lint
 npm run build
 ```
 
-To build and verify the native macOS application itself from the repository root:
+Static checks and headless Chrome verification (via `design-taste-frontend`):
 
-```bash
-./Scripts/check.sh && ./Scripts/run.sh
-```
+- `copy-lint.mjs out/index.html --kind software`
+- `public/assets/layout/check.mjs --url out/index.html --root out --profile .taste-skill/chrome-layout-check --sizes 1440x900,1024x768,820x1180,768x1024,390x844 --shots shots/layout`
+- `shoot.mjs --url out/index.html --root out --profile .taste-skill/chrome-shoot --w 1440 --h 900 --out shots/1440.png --tiles shots/tiles-1440`
+- `perf.mjs out/index.html --root out`
+- `consistency.mjs out/index.html --root out --profile .taste-skill/chrome-consistency`
+- `gate.mjs out/index.html --root out`

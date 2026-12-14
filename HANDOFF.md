@@ -1,28 +1,33 @@
 # Session Handoff
 
 ## Context & Current Task
-- **Branch**: `main`
-- **Current Task**: Firebase Authentication and Cloud Firestore encrypted credential storage (zero macOS Keychain usage), OpenAI `gpt-live-1.1` default model update, OpenRouter provider with grouped Model Picker, provider-scoped Settings UI, and web-grounded / anti-refusal answer improvements across all providers.
+- **Date**: `2026-12-14`
+- **Branch**: `main` (ahead of pushed commit `5c84057`; Stitch Precision Dark UI redesign, full engineering/product/UI-UX audit improvements, landing-page alignment, and docs sync are uncommitted in the working tree)
+- **Current Task**: Completed full codebase audit/overhaul, upgraded default Gemini Live model to `gemini-4-live`, implemented per-account preference isolation + flush-before-sign-out, refreshed `/Applications/MyCluely.app`, and synced with GitHub (`origin/main`).
 
-## Completed Work
-- **Firebase Auth & Cloud Firestore Encrypted Credentials (Zero Keychain)**:
-  - Replaced local Keychain persistence with [Sources/Auth/FirebaseBackendService.swift](Sources/Auth/FirebaseBackendService.swift), encrypting Gemini, OpenAI, and OpenRouter API keys via AES-GCM-256 (`HKDF<SHA256>`) stored exclusively in Cloud Firestore and kept in memory only for the active session.
-  - Updated [Sources/Auth/AuthManager.swift](Sources/Auth/AuthManager.swift), [Sources/Auth/AuthStorage.swift](Sources/Auth/AuthStorage.swift), [Sources/Auth/AuthModels.swift](Sources/Auth/AuthModels.swift), [Sources/Auth/GoogleOAuthService.swift](Sources/Auth/GoogleOAuthService.swift), and [Sources/AI/KeychainHelper.swift](Sources/AI/KeychainHelper.swift) to eliminate `Security.framework` / `SecItem*` linkage across [Scripts/build.sh](Scripts/build.sh), [Scripts/test_security.sh](Scripts/test_security.sh), [Scripts/preview_native.sh](Scripts/preview_native.sh), and [Scripts/verify_auth.sh](Scripts/verify_auth.sh).
-  - Configured project backend in [firebase.json](firebase.json), [.firebaserc](.firebaserc), [firestore.rules](firestore.rules), and [firestore.indexes.json](firestore.indexes.json).
-- **AI Providers, Model Updates & Settings UI**:
-  - Updated default OpenAI Live streaming model to `gpt-live-1.1` (with `gpt-realtime-2.1` fallback) across [Sources/AI/OpenAILiveClient.swift](Sources/AI/OpenAILiveClient.swift), [Sources/Model/AppState.swift](Sources/Model/AppState.swift), documentation, and [landing-page/](landing-page/).
-  - Added **OpenRouter** (`AIProvider.openRouter`) wired through [Sources/Speech/SpeechTranscriber.swift](Sources/Speech/SpeechTranscriber.swift), [Sources/AI/AnswerService.swift](Sources/AI/AnswerService.swift), [Sources/Model/ListeningSessionController.swift](Sources/Model/ListeningSessionController.swift), and [Sources/App/ListeningSessionRuntime.swift](Sources/App/ListeningSessionRuntime.swift).
-  - Simplified provider labels to `Gemini`, `OpenAI`, and `OpenRouter`, added a grouped **Model Picker** dropdown + custom model ID input under OpenRouter (including Web Search `:online` / Perplexity Sonar presets), and scoped `API CREDENTIALS` to display only the active provider's key row in [Sources/UI/SettingsPopoverView.swift](Sources/UI/SettingsPopoverView.swift).
-- **Web Grounding & Answer Quality Across Providers**:
-  - Updated shared instructions in [Sources/AI/AnswerService.swift](Sources/AI/AnswerService.swift) (`buildSystemPrompt(isLiveAudioStream:)`) across Gemini REST, Gemini Live, OpenAI Live, and OpenRouter REST to enforce concrete facts, compact bullet points, and anti-refusal behavior.
-  - Enabled Google Search grounding (`googleSearch`) in [Sources/AI/AnswerService.swift](Sources/AI/AnswerService.swift) and [Sources/AI/GeminiLiveClient.swift](Sources/AI/GeminiLiveClient.swift), keeping `googleSearch` active when `gemini-3.8-live` retries setup without `thinkingConfig`.
-- **Window Lifecycle, Audio Capture, Packaging & Companion Web Portal**:
-  - Retained full audio mixing, `QuestionDetector`, standard macOS window lifecycle ([Sources/UI/AppWindowCoordinator.swift](Sources/UI/AppWindowCoordinator.swift), [Sources/UI/FloatingHUDWindow.swift](Sources/UI/FloatingHUDWindow.swift)), native `AppIcon.icns`, and updated tests in [Tests/](Tests/).
+## Completed Changes
+- **Runtime Reliability, Concurrency & Networking**:
+  - Updated [Sources/AI/GeminiLiveClient.swift](Sources/AI/GeminiLiveClient.swift), [Sources/AI/OpenAILiveClient.swift](Sources/AI/OpenAILiveClient.swift), and [Sources/App/ListeningSessionRuntime.swift](Sources/App/ListeningSessionRuntime.swift) to pass immutable `ListeningSessionConfiguration` snapshots (`start(configuration:ownerSessionID:)`), remove `DispatchQueue.main.sync` calls, propagate permanent live failures into `ListeningSessionController.captureFailed(_:)`, guard `AVAudioPlayerNode` playback against stopped engines, send UTF-8 `.string` frames on Gemini Live, guard against duplicate `outputTranscription` + `modelTurn` text, support manual Quick Ask turns (`sendTextPrompt(_:qaID:)`), and stamp `providerLabel` + `sourceLabel` on every live/REST/speech `QAItem`.
+  - Updated [Sources/Audio/AudioManager.swift](Sources/Audio/AudioManager.swift) to throttle `AppState.audioLevel` UI updates to ~22 Hz while keeping `onAudioLevelChange` unthrottled for tests.
+  - Updated [Sources/Auth/FirebaseBackendService.swift](Sources/Auth/FirebaseBackendService.swift) and [Sources/Auth/AuthManager.swift](Sources/Auth/AuthManager.swift) with a single reusable ephemeral `URLSession`, observable `CloudSyncState` + `retryCloudSync()`, and bounded `waitForPendingCloudSync(timeoutSeconds:)` awaited during [AppDelegate.swift](Sources/App/AppDelegate.swift) termination.
+  - Added header-authenticated live key testing (`AnswerService.verifyAPIKey(_:provider:)`) in [Sources/AI/AnswerService.swift](Sources/AI/AnswerService.swift) and `Cmd+Shift+C` ("Copy Latest Answer") in [Sources/App/AppDelegate.swift](Sources/App/AppDelegate.swift).
+- **Floating HUD Performance & UX Overhaul**:
+  - Updated [Sources/UI/FloatingHUDWindow.swift](Sources/UI/FloatingHUDWindow.swift) to observe targeted publishers (excluding `$audioLevel`), reveal authenticated HUDs via `orderFrontRegardless()` without stealing focus, resolve active displays cleanly, and preserve anchor alignment + screen bounds on resize.
+  - Updated [Sources/UI/Theme.swift](Sources/UI/Theme.swift), [Sources/UI/QuestionAnswerCard.swift](Sources/UI/QuestionAnswerCard.swift), [Sources/UI/FloatingHUDView.swift](Sources/UI/FloatingHUDView.swift), and [Sources/UI/TranscriptLiveView.swift](Sources/UI/TranscriptLiveView.swift) with `HUDCircleIconButton` hover feedback, per-code-block copy buttons, OpenRouter regenerate fix, clickable HUD history copy, bookmark toggles, `LIVE` pill badge, and distinct stream-status chips.
+- **Main Workspace, History, Settings, Onboarding & Landing Page**:
+  - Updated [Sources/UI/MainWindowView.swift](Sources/UI/MainWindowView.swift) with a focused signed-out studio welcome screen, full-height responsive Live Session panes, bottom Quick Ask follow-up bar, truthful `Auto-Stream` indicator, live session timer, `⌘⇧C` shortcut badge, live bookmark button, and accurate `Speak` availability.
+  - Updated [Sources/UI/RecentAnswersView.swift](Sources/UI/RecentAnswersView.swift) to show `activeQA` live at the top without mutating history, export `.md` via native `NSSavePanel`, support single-item removal and `↑`/`↓` keyboard navigation, and keep RAM counters consistent.
+  - Updated [Sources/UI/FloatingHUDShowcaseView.swift](Sources/UI/FloatingHUDShowcaseView.swift), [Sources/UI/PreferencesVaultView.swift](Sources/UI/PreferencesVaultView.swift), [Sources/UI/SettingsPopoverView.swift](Sources/UI/SettingsPopoverView.swift), [Sources/UI/AuthView.swift](Sources/UI/AuthView.swift), [Sources/UI/ApiKeyPromptView.swift](Sources/UI/ApiKeyPromptView.swift), and [Resources/Info.plist](Resources/Info.plist) with live API key **Test** / **Clear**, live cloud sync state + retry, live macOS TCC permission diagnostics, and cleaner onboarding/settings states.
+  - Updated [landing-page/src/app/layout.tsx](landing-page/src/app/layout.tsx), [landing-page/src/components/FAQ.tsx](landing-page/src/components/FAQ.tsx), [landing-page/src/app/privacy/page.tsx](landing-page/src/app/privacy/page.tsx), [Scripts/security_scan.py](Scripts/security_scan.py), and unit tests across [Tests/](Tests/).
+  - Synchronized [AGENTS.md](AGENTS.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [HANDOFF.md](HANDOFF.md).
 
-## Verification & Test Coverage
-- **Pre-Commit Gate (`Scripts/check.sh`)**: Compiles and executes offline unit suites (`Scripts/test_security.sh`) covering auth, Firebase AES-GCM encryption/sync, OpenAI/Gemini Live payloads, `QuestionDetector`, `AudioBufferConverter`, `AudioManager`, async epochs, `AnswerService` lifecycle (Gemini + OpenRouter), `ListeningSessionController`, and `AppState` presentation under `-warnings-as-errors`, builds and signs `build/MyCluely.app`, and runs `Scripts/security_scan.py`.
-- **Visual Preview (`Scripts/preview_native.sh`)**: Renders native views (`live-default`, `live-minimum`, `recent-answers`, `settings`, `settings-openrouter`, `hud-full`, `hud-pill`, `api-key`, `sign-in`) in [Tests/NativePreview.swift](Tests/NativePreview.swift).
+## Verification Evidence
+- `./Scripts/check.sh`: **PASS** — all 9 offline unit suites passed, signed `build/MyCluely.app` + `build/MyCluely.zip` compiled with `-warnings-as-errors`, and `python3 Scripts/security_scan.py` reviewed with zero new credential/path/email findings in modified files.
+- `./Scripts/verify_auth.sh`: **PASS** — zero `Security.framework` / `SecItem` linkage, zero legacy preference fields.
+- `./Scripts/preview_native.sh`: **PASS** — all 11 `.darkAqua` screenshots rendered and visually inspected (`hud-full` `440` pt and `hud-pill` `340x52` pt frame assertions passed).
+- `cd landing-page && npm run lint && npm run build`: **PASS** — zero lint errors and zero Next.js metadata warnings.
 
 ## Remaining Work / Next Steps
-- Review repository history or push `main` to remote when ready.
-- Optionally run `npm install && npm run lint && npm run build` inside `landing-page/` in a networked environment to validate web build output locally.
+1. Run manual interactive desktop verification via `./Scripts/run.sh`: verify live macOS TCC prompts, real Gemini/OpenAI/OpenRouter API key **Test** + live streaming sessions, Firebase Auth/Firestore sync badge, native `.md` export save dialog, non-activating `Cmd+Shift+H` HUD focus retention, and `Cmd+M` minimize behavior.
+2. *(Security architecture follow-up)* If zero-knowledge end-to-end cloud key encryption is desired in a future milestone, plan a versioned vault upgrade (`aes-gcm-user-secret-v2`) with a user-held recovery passphrase rather than deriving the wrapping key solely from `projectId` + `uid`.
+3. Review `git status` and `git diff`, then commit and push to `main` when ready.

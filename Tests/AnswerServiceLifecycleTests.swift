@@ -195,6 +195,7 @@ struct AnswerServiceLifecycleTestsRunner {
         await waitUntil({ updates.last?.status == .completed }, "Complete a valid fallback request")
         check(models == ["fixture-preferred", "gemini-3.8-flash"], "Try the preferred model followed by the primary fallback")
         check(updates.last?.answer == "Fixture fallback answer", "Publish the successful fallback response")
+        check(updates.last?.providerLabel == "Gemini 3.8 Flash", "Stamp the resolved fallback model label onto the completed QAItem")
     }
 
     @MainActor
@@ -390,5 +391,15 @@ struct AnswerServiceLifecycleTestsRunner {
         await waitUntil({ updates.last?.status == .completed }, "Complete OpenRouter fallback request")
         check(models == ["anthropic/claude-3.7-sonnet", "openrouter/auto"], "OpenRouter tries preferred model followed by openrouter/auto fallback")
         check(updates.last?.answer == "OpenRouter fallback answer", "Publish OpenRouter fallback response")
+        check(updates.last?.providerLabel == "OpenRouter · openrouter/auto", "Stamp resolved OpenRouter fallback model label")
+
+        // Header-authenticated API key verification requests (never query params)
+        check(AnswerService.makeVerificationRequest(apiKey: "   ", provider: .gemini) == nil, "Reject blank API key verification request")
+        let geminiReq = AnswerService.makeVerificationRequest(apiKey: fixtureKey, provider: .gemini)
+        check(geminiReq?.value(forHTTPHeaderField: "x-goog-api-key") == fixtureKey && geminiReq?.url?.query?.contains(fixtureKey) == false, "Gemini key verification uses x-goog-api-key header without URL query leakage")
+        let openAIReq = AnswerService.makeVerificationRequest(apiKey: fixtureKey, provider: .openAI)
+        check(openAIReq?.value(forHTTPHeaderField: "Authorization") == "Bearer \(fixtureKey)", "OpenAI key verification uses Authorization Bearer header")
+        let openRouterReq = AnswerService.makeVerificationRequest(apiKey: fixtureKey, provider: .openRouter)
+        check(openRouterReq?.value(forHTTPHeaderField: "Authorization") == "Bearer \(fixtureKey)" && openRouterReq?.value(forHTTPHeaderField: "X-Title") == "MyCluely", "OpenRouter key verification uses Authorization Bearer and app headers")
     }
 }

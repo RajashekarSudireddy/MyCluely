@@ -14,6 +14,9 @@ public struct QAItem: Identifiable, Equatable {
     public let timestamp: Date
     public var status: QAStatus
     public var isExpanded: Bool
+    public var isBookmarked: Bool
+    public var providerLabel: String?
+    public var sourceLabel: String?
     
     public init(
         id: UUID = UUID(),
@@ -21,7 +24,10 @@ public struct QAItem: Identifiable, Equatable {
         answer: String = "",
         timestamp: Date = Date(),
         status: QAStatus = .detecting,
-        isExpanded: Bool = true
+        isExpanded: Bool = true,
+        isBookmarked: Bool = false,
+        providerLabel: String? = nil,
+        sourceLabel: String? = nil
     ) {
         self.id = id
         self.question = question
@@ -29,5 +35,8 @@ public struct QAItem: Identifiable, Equatable {
         self.timestamp = timestamp
         self.status = status
         self.isExpanded = isExpanded
+        self.isBookmarked = isBookmarked
+        self.providerLabel = providerLabel
+        self.sourceLabel = sourceLabel
     }
 }

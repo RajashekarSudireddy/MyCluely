@@ -5,7 +5,7 @@ import AppKit
 public struct SettingsPopoverView: View {
     @ObservedObject var appState: AppState
     @Binding var isPresented: Bool
-    
+
     @State private var showGeminiApiKey: Bool = false
     @State private var showOpenAIApiKey: Bool = false
     @State private var showOpenRouterApiKey: Bool = false
@@ -25,7 +25,8 @@ public struct SettingsPopoverView: View {
     @State private var showDeleteAccountConfirmation = false
     @State private var isDeletingAccount = false
     @State private var accountActionError: String?
-    
+    @State private var verifyingProvider: AIProvider? = nil
+
     public init(appState: AppState, isPresented: Binding<Bool>, showsHUDControls: Bool = false) {
         _ = showsHUDControls
         self.appState = appState
@@ -35,35 +36,36 @@ public struct SettingsPopoverView: View {
         self._openRouterKeyDraft = State(initialValue: appState.openRouterApiKey)
         self._openRouterModelDraft = State(initialValue: appState.openRouterModelName)
     }
-    
+
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 11) {
             // Account Section
             accountSection
-            
+
             // Audio Source Picker
             audioSourceSection
-            
+
             // AI Model Provider
             aiProviderSection
-            
+
             // AI Intelligence Engine
             intelligenceEngineSection
-            
+
             // Model Configuration
             modelConfigurationSection
 
             // API Keys
             apiKeysSection
-            
+
             // Toggles
             preferencesSection
-            
+
             // Bottom Action Bar
             footerSection
         }
         .padding(14)
         .frame(width: 372)
+        .preferredColorScheme(.dark)
         .alert("Delete Account?", isPresented: $showDeleteAccountConfirmation) {
             Button("Delete Account", role: .destructive) {
                 deleteCurrentAccount()
@@ -100,64 +102,83 @@ public struct SettingsPopoverView: View {
             showOpenRouterApiKey = false
         }
     }
-    
+
     // MARK: - Account Section
     private var accountSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("ACCOUNT & SECURITY")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.secondary)
-                .tracking(0.5)
-            
+            HStack {
+                Text("ACCOUNT & SECURITY")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Theme.onSurfaceVariant)
+                    .tracking(0.6)
+                Spacer()
+                let vaultBadge = vaultStatusBadge
+                StitchStatusPill(
+                    vaultBadge.label,
+                    color: vaultBadge.color,
+                    showDot: true
+                )
+            }
+
             if let user = appState.currentUser {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
-                        // Avatar / Badge
                         ZStack {
                             Circle()
-                                .fill(user.authProvider == .google ? Color.white : Theme.accentColor.opacity(0.18))
+                                .fill(user.authProvider == .google ? Color.white : Theme.primaryBlue.opacity(0.20))
                                 .frame(width: 32, height: 32)
-                            
+                                .overlay(Circle().stroke(Theme.borderMedium, lineWidth: 1))
+
                             if user.authProvider == .google {
                                 GoogleLogoView(size: 16)
                             } else {
                                 Text(String(user.displayName.prefix(1)).uppercased())
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundColor(Theme.accentColor)
+                                    .font(.system(size: 13.5, weight: .bold))
+                                    .foregroundColor(Theme.primaryLight)
                             }
                         }
-                        
-                        VStack(alignment: .leading, spacing: 1.5) {
+
+                        VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 5) {
                                 Text(user.displayName)
                                     .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(.primary)
-                                
+                                    .foregroundColor(Theme.onSurface)
+                                    .lineLimit(1)
+
                                 HStack(spacing: 3) {
                                     Image(systemName: user.authProvider.iconName)
                                         .font(.system(size: 8))
                                     Text(user.authProvider.rawValue)
-                                        .font(.system(size: 8.5, weight: .medium))
+                                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                                 }
-                                .padding(.horizontal, 5)
+                                .padding(.horizontal, 5.5)
                                 .padding(.vertical, 1.5)
-                                .background(user.authProvider == .google ? Color.blue.opacity(0.12) : Color.primary.opacity(0.08))
-                                .foregroundColor(user.authProvider == .google ? Color.blue : .secondary)
-                                .cornerRadius(4)
+                                .background(
+                                    user.authProvider == .google ? Theme.primaryBlue.opacity(0.10) : Theme.surfaceHigh,
+                                    in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .stroke(
+                                            user.authProvider == .google ? Theme.primaryBlue.opacity(0.24) : Theme.borderSubtle,
+                                            lineWidth: 0.75
+                                        )
+                                )
+                                .foregroundColor(user.authProvider == .google ? Theme.primaryLight : Theme.onSurfaceVariant)
                             }
-                            
+
                             Text(user.email)
-                                .font(.system(size: 10))
-                                .foregroundColor(.secondary)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(Theme.onSurfaceVariant)
+                                .lineLimit(1)
                         }
-                        
-                        Spacer()
-                        
-                        // Sign Out Button
+
+                        Spacer(minLength: 4)
+
                         Button(action: {
-                            withAnimation {
-                                isPresented = false
-                                appState.signOut()
+                            isPresented = false
+                            Task { @MainActor in
+                                await appState.signOutAsync()
                             }
                         }) {
                             HStack(spacing: 4) {
@@ -167,20 +188,23 @@ public struct SettingsPopoverView: View {
                                     .font(.system(size: 10, weight: .semibold))
                             }
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.08))
-                            .foregroundColor(.primary)
-                            .cornerRadius(6)
+                            .padding(.vertical, 4.5)
+                            .background(Theme.surfaceHigh, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .foregroundColor(Theme.onSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Theme.borderMedium, lineWidth: 1)
+                            )
                         }
                         .buttonStyle(.plain)
                         .help("Sign out and lock application")
                     }
-                    
+
                     HStack {
                         if let accountActionError {
                             Text(accountActionError)
                                 .font(.system(size: 9.5))
-                                .foregroundColor(.red)
+                                .foregroundColor(Theme.errorCoral)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer()
@@ -189,19 +213,14 @@ public struct SettingsPopoverView: View {
                             showDeleteAccountConfirmation = true
                         }
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.red)
+                        .foregroundColor(Theme.errorCoral)
                         .buttonStyle(.plain)
                         .disabled(isDeletingAccount)
                         .help("Permanently remove this account and its saved API keys")
                     }
                 }
-                .padding(9)
-                .background(Color.primary.opacity(0.04))
-                .cornerRadius(Theme.innerCornerRadius)
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.innerCornerRadius)
-                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                )
+                .padding(10)
+                .stitchCard(background: Theme.surfaceLow, cornerRadius: Theme.innerCornerRadius, borderColor: Theme.borderSubtle, lineWidth: 1)
             }
         }
     }
@@ -220,94 +239,105 @@ public struct SettingsPopoverView: View {
             }
         }
     }
-    
+
     // MARK: - Audio Source
     private var audioSourceSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("AUDIO CAPTURE SOURCE")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.secondary)
-                .tracking(0.5)
-            
-            HStack(spacing: 6) {
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(Theme.onSurfaceVariant)
+                .tracking(0.6)
+
+            HStack(spacing: 4) {
                 ForEach(AudioSourceType.allCases) { source in
                     let isSelected = appState.audioSource == source
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
                             appState.audioSource = source
                         }
                     }) {
                         HStack(spacing: 5) {
                             Image(systemName: source.iconName)
-                                .font(.system(size: 11))
+                                .font(.system(size: 10.5))
+                                .foregroundColor(isSelected ? Theme.primaryLight : Theme.mutedText)
                             Text(source.rawValue)
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(isSelected ? Theme.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
-                        .foregroundColor(isSelected ? Theme.accentColor : .primary)
-                        .cornerRadius(Theme.buttonCornerRadius)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                                .stroke(isSelected ? Theme.accentColor.opacity(0.5) : Color.white.opacity(0.08), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-    
-    // MARK: - AI Model Provider
-    private var aiProviderSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("AI MODEL PROVIDER")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.secondary)
-                .tracking(0.5)
-            
-            HStack(spacing: 6) {
-                ForEach(AIProvider.allCases) { provider in
-                    let isSelected = appState.aiProvider == provider
-                    Button(action: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            appState.aiProvider = provider
-                        }
-                    }) {
-                        HStack(spacing: 5) {
-                            Image(systemName: provider.iconName)
-                                .font(.system(size: 11))
-                                .foregroundColor(isSelected ? Theme.accentColor : .secondary)
-                            Text(provider.shortName)
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(isSelected ? Theme.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
-                        .foregroundColor(isSelected ? Theme.accentColor : .primary)
-                        .cornerRadius(Theme.buttonCornerRadius)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            isSelected ? Theme.surfaceHigh : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        )
+                        .foregroundColor(isSelected ? Theme.onSurface : Theme.onSurfaceVariant)
                         .overlay(
-                            RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                                .stroke(isSelected ? Theme.accentColor.opacity(0.5) : Color.white.opacity(0.08), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                .stroke(isSelected ? Theme.borderMedium : Color.clear, lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
                 }
             }
+            .padding(3.5)
+            .stitchCard(background: Theme.surfaceLowest, cornerRadius: 9, borderColor: Theme.borderSubtle, lineWidth: 1)
         }
     }
-    
+
+    // MARK: - AI Model Provider
+    private var aiProviderSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("AI MODEL PROVIDER")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(Theme.onSurfaceVariant)
+                .tracking(0.6)
+
+            HStack(spacing: 4) {
+                ForEach(AIProvider.allCases) { provider in
+                    let isSelected = appState.aiProvider == provider
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            appState.aiProvider = provider
+                        }
+                    }) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(isSelected ? Theme.tertiaryGreen : Theme.mutedText.opacity(0.45))
+                                .frame(width: 6, height: 6)
+                            Text(provider.shortName)
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            isSelected ? Theme.surfaceHigh : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        )
+                        .foregroundColor(isSelected ? Theme.onSurface : Theme.onSurfaceVariant)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                .stroke(isSelected ? Theme.borderMedium : Color.clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3.5)
+            .stitchCard(background: Theme.surfaceLowest, cornerRadius: 9, borderColor: Theme.borderSubtle, lineWidth: 1)
+        }
+    }
+
     // MARK: - Intelligence Engine
     private var intelligenceEngineSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("INTELLIGENCE ENGINE")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.secondary)
-                .tracking(0.5)
-            
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(Theme.onSurfaceVariant)
+                .tracking(0.6)
+
             VStack(spacing: 6) {
                 if appState.aiProvider == .openRouter {
                     openRouterEngineCard(
@@ -316,7 +346,6 @@ public struct SettingsPopoverView: View {
                         statusBadge: appState.liveStreamingStatus.contains("Active") ? "Connected" : nil
                     )
                 } else {
-                    // Cloud Live Option Card
                     let liveTitle = appState.aiProvider == .gemini
                         ? "24/7 Cloud Live (Gemini Live)"
                         : "24/7 Cloud Live (OpenAI Live)"
@@ -327,17 +356,16 @@ public struct SettingsPopoverView: View {
                     engineCard(
                         mode: .liveStreaming,
                         icon: appState.aiProvider.iconName,
-                        iconColor: appState.aiProvider == .gemini ? Color.cyan : Color.green,
+                        iconColor: appState.aiProvider == .gemini ? Theme.primaryLight : Theme.tertiaryGreen,
                         title: liveTitle,
                         subtitle: liveSubtitle,
                         statusBadge: appState.liveStreamingStatus.contains("Active") ? "Connected" : nil
                     )
 
-                    // Local STT Option Card
                     engineCard(
                         mode: .localSTT,
                         icon: "cpu",
-                        iconColor: Theme.questionColor,
+                        iconColor: Theme.primaryLight,
                         title: "Local STT + Fast REST",
                         subtitle: "Apple Speech recognition with Gemini answers.",
                         statusBadge: nil
@@ -350,145 +378,120 @@ public struct SettingsPopoverView: View {
     private func openRouterEngineCard(title: String, subtitle: String, statusBadge: String?) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: AIProvider.openRouter.iconName)
-                .font(.system(size: 13, weight: .bold))
-                .foregroundColor(.orange)
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(Theme.warningAmber)
                 .frame(width: 18)
                 .padding(.top, 1)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 6) {
                     Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.primary)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Theme.onSurface)
 
                     if let badge = statusBadge {
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 5, height: 5)
-                            Text(badge)
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.green)
-                        }
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.green.opacity(0.12))
-                        .cornerRadius(4)
+                        StitchStatusPill(badge, color: Theme.tertiaryGreen, showDot: true)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 13))
-                        .foregroundColor(Theme.accentColor)
+                        .foregroundColor(Theme.primaryBlue)
                 }
 
                 Text(subtitle)
                     .font(.system(size: 10))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(Theme.onSurfaceVariant)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(8)
-        .background(Theme.accentColor.opacity(0.1))
-        .cornerRadius(Theme.innerCornerRadius)
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.innerCornerRadius)
-                .stroke(Theme.accentColor.opacity(0.4), lineWidth: 1)
-        )
+        .padding(9)
+        .stitchCard(background: Theme.surfaceContainer, cornerRadius: Theme.innerCornerRadius, borderColor: Theme.primaryBlue.opacity(0.45), lineWidth: 1)
     }
-    
+
     private func engineCard(mode: AnsweringMode, icon: String, iconColor: Color, title: String, subtitle: String, statusBadge: String?) -> some View {
         let isSelected = appState.answeringMode == mode
         return Button(action: {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(.easeInOut(duration: 0.16)) {
                 appState.answeringMode = mode
             }
         }) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: icon)
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(iconColor)
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(isSelected ? iconColor : Theme.mutedText)
                     .frame(width: 18)
                     .padding(.top, 1)
-                
-                VStack(alignment: .leading, spacing: 2) {
+
+                VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 6) {
                         Text(title)
-                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                            .foregroundColor(.primary)
-                        
+                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundColor(Theme.onSurface)
+
                         if let badge = statusBadge {
-                            HStack(spacing: 3) {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 5, height: 5)
-                                Text(badge)
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundColor(.green)
-                            }
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color.green.opacity(0.12))
-                            .cornerRadius(4)
+                            StitchStatusPill(badge, color: Theme.tertiaryGreen, showDot: true)
                         }
-                        
-                        Spacer()
-                        
+
+                        Spacer(minLength: 4)
+
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 13))
-                            .foregroundColor(isSelected ? Theme.accentColor : .secondary.opacity(0.5))
+                            .foregroundColor(isSelected ? Theme.primaryBlue : Theme.mutedText.opacity(0.5))
                     }
-                    
+
                     Text(subtitle)
                         .font(.system(size: 10))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Theme.onSurfaceVariant)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(8)
-            .background(isSelected ? Theme.accentColor.opacity(0.1) : Color.primary.opacity(0.04))
-            .cornerRadius(Theme.innerCornerRadius)
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.innerCornerRadius)
-                    .stroke(isSelected ? Theme.accentColor.opacity(0.4) : Color.white.opacity(0.08), lineWidth: 1)
+            .padding(9)
+            .stitchCard(
+                background: isSelected ? Theme.surfaceContainer : Theme.surfaceLow,
+                cornerRadius: Theme.innerCornerRadius,
+                borderColor: isSelected ? Theme.primaryBlue.opacity(0.45) : Theme.borderSubtle,
+                lineWidth: 1
             )
         }
         .buttonStyle(.plain)
     }
-    
+
     // MARK: - Active Model Configuration
     private var modelConfigurationSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(modelSectionTitle)
                     .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .tracking(0.5)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Theme.onSurfaceVariant)
+                    .tracking(0.6)
 
                 Spacer()
 
                 Text(activeModelBadge)
                     .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                    .font(.system(size: 8.5, weight: .bold))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(Theme.accentColor.opacity(0.18))
-                    .foregroundColor(Theme.accentColor)
-                    .cornerRadius(4)
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(Theme.primaryBlue.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Theme.primaryBlue.opacity(0.24), lineWidth: 0.75)
+                    )
+                    .foregroundColor(Theme.primaryLight)
             }
 
             if appState.requiredAPIKeyProvider == .gemini {
                 if appState.answeringMode == .liveStreaming {
-                    // Gemini Live Models (3.8 Live & 3.8 Live Extended Thinking)
                     HStack(spacing: 6) {
                         modelSelectButton(
-                            title: "Gemini 3.8 Live",
+                            title: "Gemini 4 Live",
                             subtitle: "Ultra-low latency",
-                            modelId: "gemini-3.8-live",
+                            modelId: "gemini-4-live",
                             current: $appState.geminiLiveModel
                         )
                         modelSelectButton(
@@ -499,7 +502,6 @@ public struct SettingsPopoverView: View {
                         )
                     }
                 } else {
-                    // Gemini 3.8 Series Catalog REST Models
                     HStack(spacing: 6) {
                         modelSelectButton(
                             title: "3.8 Flash",
@@ -522,7 +524,6 @@ public struct SettingsPopoverView: View {
                     }
                 }
             } else if appState.requiredAPIKeyProvider == .openAI {
-                // OpenAI Models (gpt-live-1.1 default, gpt-realtime-2.1)
                 HStack(spacing: 6) {
                     modelSelectButton(
                         title: "GPT Live 1.1",
@@ -538,7 +539,6 @@ public struct SettingsPopoverView: View {
                     )
                 }
             } else {
-                // OpenRouter Models
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 6) {
                         modelSelectButton(
@@ -567,63 +567,6 @@ public struct SettingsPopoverView: View {
         }
     }
 
-    private struct OpenRouterCatalogModel: Identifiable {
-        let id: String
-        let title: String
-    }
-
-    private struct OpenRouterCatalogGroup: Identifiable {
-        var id: String { name }
-        let name: String
-        let models: [OpenRouterCatalogModel]
-    }
-
-    private static let openRouterCatalogGroups: [OpenRouterCatalogGroup] = [
-        OpenRouterCatalogGroup(name: "Routing", models: [
-            OpenRouterCatalogModel(id: "openrouter/auto", title: "Auto Router (Best model)")
-        ]),
-        OpenRouterCatalogGroup(name: "Web Search (Online)", models: [
-            OpenRouterCatalogModel(id: "openrouter/auto:online", title: "Auto Router (Web Search)"),
-            OpenRouterCatalogModel(id: "perplexity/sonar-pro", title: "Perplexity Sonar Pro"),
-            OpenRouterCatalogModel(id: "perplexity/sonar", title: "Perplexity Sonar")
-        ]),
-        OpenRouterCatalogGroup(name: "Anthropic", models: [
-            OpenRouterCatalogModel(id: "anthropic/claude-3.7-sonnet", title: "Claude 3.7 Sonnet"),
-            OpenRouterCatalogModel(id: "anthropic/claude-sonnet-4", title: "Claude Sonnet 4"),
-            OpenRouterCatalogModel(id: "anthropic/claude-3.5-haiku", title: "Claude 3.5 Haiku")
-        ]),
-        OpenRouterCatalogGroup(name: "OpenAI", models: [
-            OpenRouterCatalogModel(id: "openai/gpt-4.1-mini", title: "GPT-4.1 Mini"),
-            OpenRouterCatalogModel(id: "openai/gpt-4.1", title: "GPT-4.1"),
-            OpenRouterCatalogModel(id: "openai/o4-mini", title: "o4-mini")
-        ]),
-        OpenRouterCatalogGroup(name: "Google", models: [
-            OpenRouterCatalogModel(id: "google/gemini-2.5-flash", title: "Gemini 2.5 Flash"),
-            OpenRouterCatalogModel(id: "google/gemini-2.5-pro", title: "Gemini 2.5 Pro")
-        ]),
-        OpenRouterCatalogGroup(name: "DeepSeek", models: [
-            OpenRouterCatalogModel(id: "deepseek/deepseek-chat-v3-0324", title: "DeepSeek V3"),
-            OpenRouterCatalogModel(id: "deepseek/deepseek-r1", title: "DeepSeek R1")
-        ]),
-        OpenRouterCatalogGroup(name: "Meta & Open Weights", models: [
-            OpenRouterCatalogModel(id: "meta-llama/llama-4-maverick", title: "Llama 4 Maverick"),
-            OpenRouterCatalogModel(id: "qwen/qwen3-235b-a22b", title: "Qwen3 235B")
-        ]),
-        OpenRouterCatalogGroup(name: "xAI", models: [
-            OpenRouterCatalogModel(id: "x-ai/grok-3-beta", title: "Grok 3"),
-            OpenRouterCatalogModel(id: "x-ai/grok-3-mini-beta", title: "Grok 3 Mini")
-        ])
-    ]
-
-    private var selectedOpenRouterCatalogEntry: OpenRouterCatalogModel? {
-        for group in Self.openRouterCatalogGroups {
-            if let match = group.models.first(where: { $0.id == appState.openRouterModelName }) {
-                return match
-            }
-        }
-        return nil
-    }
-
     private var openRouterModelPickerSection: some View {
         let trimmedDraft = openRouterModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let canApplyCustom = !trimmedDraft.isEmpty && trimmedDraft != appState.openRouterModelName
@@ -631,24 +574,24 @@ public struct SettingsPopoverView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("MODEL PICKER")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .tracking(0.4)
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Theme.onSurfaceVariant)
+                    .tracking(0.5)
 
                 Spacer()
 
                 Link("Browse Models ↗", destination: URL(string: "https://openrouter.ai/models")!)
-                    .font(.system(size: 9.5))
-                    .foregroundColor(Theme.accentColor)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(Theme.primaryLight)
             }
 
             Menu {
-                ForEach(Self.openRouterCatalogGroups) { group in
+                ForEach(OpenRouterModelCatalog.groups) { group in
                     Section(group.name) {
                         ForEach(group.models) { model in
                             let isSelected = appState.openRouterModelName == model.id
                             Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
+                                withAnimation(.easeInOut(duration: 0.16)) {
                                     appState.openRouterModelName = model.id
                                     openRouterModelDraft = model.id
                                 }
@@ -663,31 +606,36 @@ public struct SettingsPopoverView: View {
                     }
                 }
             } label: {
-                Label(
-                    "\(selectedOpenRouterCatalogEntry?.title ?? "Custom Model") · \(appState.openRouterModelName)",
-                    systemImage: "cpu"
-                )
-                .font(.system(size: 11, weight: .medium))
+                HStack(spacing: 6) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.primaryLight)
+                    Text("\(OpenRouterModelCatalog.entry(for: appState.openRouterModelName)?.title ?? "Custom Model") · \(appState.openRouterModelName)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(Theme.onSurface)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(Theme.mutedText)
+                }
             }
             .menuStyle(.borderlessButton)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.05))
-            .cornerRadius(Theme.buttonCornerRadius)
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                    .stroke(Theme.accentColor.opacity(0.3), lineWidth: 1)
-            )
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .stitchCard(background: Theme.surfaceContainer, cornerRadius: Theme.buttonCornerRadius, borderColor: Theme.borderMedium, lineWidth: 1)
 
             HStack(spacing: 6) {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(Theme.mutedText)
 
                 TextField("Custom model ID (e.g. deepseek/deepseek-r1)", text: $openRouterModelDraft)
                     .textFieldStyle(.plain)
                     .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(Theme.onSurface)
                     .onSubmit {
                         applyCustomOpenRouterModel()
                     }
@@ -697,29 +645,26 @@ public struct SettingsPopoverView: View {
                     Text("Apply")
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(canApplyCustom ? Theme.accentColor : Color.primary.opacity(0.08))
-                        .foregroundColor(canApplyCustom ? .white : .secondary)
-                        .cornerRadius(4)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            canApplyCustom ? Theme.primaryBlue : Theme.surfaceHigh,
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
+                        .foregroundColor(canApplyCustom ? .white : Theme.mutedText)
                 }
                 .buttonStyle(.plain)
                 .disabled(!canApplyCustom)
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.04))
-            .cornerRadius(Theme.buttonCornerRadius)
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
-            )
+            .padding(.vertical, 6)
+            .stitchCard(background: Theme.surfaceLowest, cornerRadius: Theme.buttonCornerRadius, borderColor: Theme.borderSubtle, lineWidth: 1)
         }
     }
 
     private func applyCustomOpenRouterModel() {
         let trimmed = openRouterModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        withAnimation(.easeInOut(duration: 0.18)) {
+        withAnimation(.easeInOut(duration: 0.16)) {
             appState.openRouterModelName = trimmed
             openRouterModelDraft = trimmed
         }
@@ -727,7 +672,8 @@ public struct SettingsPopoverView: View {
 
     private var modelSectionTitle: String {
         switch appState.requiredAPIKeyProvider {
-        case .gemini: return "GEMINI 3.8 MODEL"
+        case .gemini:
+            return appState.answeringMode == .liveStreaming ? "GEMINI LIVE MODEL" : "GEMINI 3.8 MODEL"
         case .openAI: return "OPENAI STREAMING MODEL"
         case .openRouter: return "OPENROUTER MODEL"
         }
@@ -747,42 +693,47 @@ public struct SettingsPopoverView: View {
     private func modelSelectButton(title: String, subtitle: String, modelId: String, current: Binding<String>) -> some View {
         let isSelected = current.wrappedValue == modelId
         return Button(action: {
-            withAnimation(.easeInOut(duration: 0.18)) {
+            withAnimation(.easeInOut(duration: 0.16)) {
                 current.wrappedValue = modelId
             }
         }) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundColor(.primary)
+                    .foregroundColor(Theme.onSurface)
+                    .lineLimit(1)
                 Text(subtitle)
-                    .font(.system(size: 8.5))
-                    .foregroundColor(isSelected ? Theme.accentColor : .secondary)
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundColor(isSelected ? Theme.primaryLight : Theme.mutedText)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 5)
-            .background(isSelected ? Theme.accentColor.opacity(0.16) : Color.primary.opacity(0.04))
-            .cornerRadius(Theme.buttonCornerRadius)
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                    .stroke(isSelected ? Theme.accentColor.opacity(0.5) : Color.white.opacity(0.08), lineWidth: 1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .stitchCard(
+                background: isSelected ? Theme.surfaceContainer : Theme.surfaceLow,
+                cornerRadius: Theme.buttonCornerRadius,
+                borderColor: isSelected ? Theme.primaryBlue.opacity(0.45) : Theme.borderSubtle,
+                lineWidth: 1
             )
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - API Keys
+    // MARK: - API Keys (Scoped Strictly to Selected Provider)
     private var apiKeysSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("API CREDENTIALS")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.secondary)
-                .tracking(0.5)
-            
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("API CREDENTIALS")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Theme.onSurfaceVariant)
+                    .tracking(0.6)
+                Spacer()
+                StitchStatusPill("AES-GCM-256", color: Theme.tertiaryGreen, systemImage: "lock.fill")
+            }
+
             switch appState.aiProvider {
             case .gemini:
-                // Gemini API Key Field
                 apiKeyRow(
                     title: "GOOGLE GEMINI API KEY",
                     key: $geminiKeyDraft,
@@ -798,7 +749,6 @@ public struct SettingsPopoverView: View {
                     onSave: { saveKey(for: .gemini) }
                 )
             case .openAI:
-                // OpenAI API Key Field
                 apiKeyRow(
                     title: "OPENAI API KEY",
                     key: $openAIKeyDraft,
@@ -814,7 +764,6 @@ public struct SettingsPopoverView: View {
                     onSave: { saveKey(for: .openAI) }
                 )
             case .openRouter:
-                // OpenRouter API Key Field
                 apiKeyRow(
                     title: "OPENROUTER API KEY",
                     key: $openRouterKeyDraft,
@@ -831,8 +780,10 @@ public struct SettingsPopoverView: View {
                 )
             }
         }
+        .padding(11)
+        .stitchCard(background: Theme.surfaceLow, cornerRadius: Theme.innerCornerRadius, borderColor: Theme.borderSubtle, lineWidth: 1)
     }
-    
+
     private func apiKeyRow(
         title: String,
         key: Binding<String>,
@@ -847,61 +798,66 @@ public struct SettingsPopoverView: View {
         isDirty: Bool,
         onSave: @escaping () -> Void
     ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Text(title)
                         .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(isActiveProvider ? .primary : .secondary)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(isActiveProvider ? Theme.onSurface : Theme.onSurfaceVariant)
                         .tracking(0.4)
-                    
+
                     if isActiveProvider {
                         Text("ACTIVE")
                             .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                            .font(.system(size: 8, weight: .bold))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Theme.accentColor.opacity(0.18))
-                            .foregroundColor(Theme.accentColor)
-                            .cornerRadius(3)
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Theme.primaryBlue.opacity(0.10), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .stroke(Theme.primaryBlue.opacity(0.24), lineWidth: 0.75)
+                            )
+                            .foregroundColor(Theme.primaryLight)
                     }
                 }
-                
+
                 Spacer()
-                
+
                 Link("Get Key ↗", destination: URL(string: getKeyUrl)!)
-                    .font(.system(size: 9.5))
-                    .foregroundColor(Theme.accentColor)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(Theme.primaryLight)
             }
-            
+
             HStack(spacing: 6) {
                 Image(systemName: "key.fill")
                     .font(.system(size: 11))
-                    .foregroundColor(isActiveProvider ? Theme.accentColor : .secondary)
-                
+                    .foregroundColor(isActiveProvider ? Theme.primaryLight : Theme.mutedText)
+
                 if showKey.wrappedValue {
                     TextField(placeholder, text: key)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(Theme.onSurface)
                         .onSubmit(onSave)
                         .accessibilityLabel(keyFieldAccessibilityLabel(for: provider))
                 } else {
                     SecureField(placeholder, text: key)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 11))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(Theme.onSurface)
                         .onSubmit(onSave)
                         .accessibilityLabel(keyFieldAccessibilityLabel(for: provider))
                 }
-                
+
                 Button(action: { showKey.wrappedValue.toggle() }) {
                     Image(systemName: showKey.wrappedValue ? "eye.slash" : "eye")
                         .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Theme.onSurfaceVariant)
                 }
                 .buttonStyle(.plain)
                 .help(showKey.wrappedValue ? "Hide Key" : "Show Key")
-                
+
                 Button(action: {
                     pasteKey(to: key, feedback: pasteFeedback)
                 }) {
@@ -910,35 +866,124 @@ public struct SettingsPopoverView: View {
                         Text(pasteFeedback.wrappedValue ? "Pasted" : "Paste")
                     }
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(pasteFeedback.wrappedValue ? .green : .primary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.08))
-                    .cornerRadius(4)
+                    .foregroundColor(pasteFeedback.wrappedValue ? Theme.tertiaryGreen : Theme.onSurface)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 3.5)
+                    .background(Theme.surfaceHigh, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(Theme.borderSubtle, lineWidth: 1)
+                    )
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.05))
-            .cornerRadius(Theme.buttonCornerRadius)
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.buttonCornerRadius)
-                    .stroke(isActiveProvider ? Theme.accentColor.opacity(0.3) : Color.white.opacity(0.1), lineWidth: 1)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .stitchCard(
+                background: Theme.surfaceLowest,
+                cornerRadius: Theme.buttonCornerRadius,
+                borderColor: isDirty ? Theme.primaryBlue.opacity(0.6) : Theme.borderMedium,
+                lineWidth: 1
             )
 
-            HStack(alignment: .top) {
+            HStack(alignment: .center, spacing: 6) {
                 if let saveMessage {
-                    Text(saveMessage)
-                        .font(.system(size: 10))
-                        .foregroundColor(saveFailed ? .red : .green)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 4) {
+                        Image(systemName: saveFailed ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
+                            .font(.system(size: 10))
+                        Text(saveMessage)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundColor(saveFailed ? Theme.errorCoral : Theme.tertiaryGreen)
                 }
-                Spacer()
-                Button("Save", action: onSave)
-                    .controlSize(.small)
-                    .disabled(!isDirty)
-                    .accessibilityLabel("Save \(keyFieldAccessibilityLabel(for: provider))")
+                Spacer(minLength: 4)
+                let hasDraft = !key.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let isVerifying = verifyingProvider == provider
+                Button(action: { verifyKey(for: provider) }) {
+                    HStack(spacing: 3.5) {
+                        if isVerifying {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(isVerifying ? "Testing…" : "Test")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundColor(hasDraft ? Theme.onSurface : Theme.mutedText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .stitchCard(
+                        background: Theme.surfaceHigh,
+                        cornerRadius: 6,
+                        borderColor: hasDraft ? Theme.borderMedium : Theme.borderSubtle
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasDraft || verifyingProvider != nil)
+                .help("Verify API key with \(provider.shortName)")
+
+                Button(action: onSave) {
+                    Text("Save")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(isDirty ? .white : Theme.mutedText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            isDirty ? Theme.primaryBlue : Theme.surfaceHigh,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(isDirty ? Color.white.opacity(0.12) : Theme.borderSubtle, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!isDirty)
+                .accessibilityLabel("Save \(keyFieldAccessibilityLabel(for: provider))")
+            }
+        }
+    }
+
+    private var vaultStatusBadge: (label: String, color: Color) {
+        guard appState.authManager.isFirebaseConfigured else {
+            return ("LOCAL VAULT", Theme.tertiaryGreen)
+        }
+        switch appState.authManager.cloudSyncState {
+        case .idle, .synced: return ("CLOUD VAULT", Theme.tertiaryGreen)
+        case .syncing: return ("SYNCING…", Theme.primaryLight)
+        case .failed: return ("SYNC FAILED", Theme.warningAmber)
+        }
+    }
+
+    private func verifyKey(for provider: AIProvider) {
+        let draft: String
+        let verificationProvider: APIKeyVerificationProvider
+        switch provider {
+        case .gemini:
+            draft = geminiKeyDraft
+            verificationProvider = .gemini
+        case .openAI:
+            draft = openAIKeyDraft
+            verificationProvider = .openAI
+        case .openRouter:
+            draft = openRouterKeyDraft
+            verificationProvider = .openRouter
+        }
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, verifyingProvider == nil else { return }
+        verifyingProvider = provider
+        Task { @MainActor in
+            defer { verifyingProvider = nil }
+            let result = await AnswerService.shared.verifyAPIKey(trimmed, provider: verificationProvider)
+            switch provider {
+            case .gemini:
+                geminiKeySaveFailed = !result.isValid
+                geminiKeySaveMessage = result.message
+            case .openAI:
+                openAIKeySaveFailed = !result.isValid
+                openAIKeySaveMessage = result.message
+            case .openRouter:
+                openRouterKeySaveFailed = !result.isValid
+                openRouterKeySaveMessage = result.message
             }
         }
     }
@@ -1000,38 +1045,45 @@ public struct SettingsPopoverView: View {
         let isCloudLive = appState.answeringMode == .liveStreaming && appState.aiProvider != .openRouter
         return VStack(spacing: 8) {
             Toggle(isOn: $appState.autoAnswer) {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text("Auto-generate answers")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Theme.onSurface)
                     Text(isCloudLive
                          ? "Cloud Live streams answers automatically in real time"
                          : "Instantly fetches answer when question is asked")
                         .font(.system(size: 9.5))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Theme.onSurfaceVariant)
                 }
             }
             .toggleStyle(.switch)
             .controlSize(.small)
+            .tint(Theme.primaryBlue)
             .disabled(isCloudLive)
-            .opacity(isCloudLive ? 0.65 : 1.0)
-            
+            .opacity(isCloudLive ? 0.6 : 1.0)
+
+            Rectangle()
+                .fill(Theme.borderSubtle)
+                .frame(height: 1)
+
             Toggle(isOn: $appState.speakAnswersAloud) {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text("Speak answers aloud")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Theme.onSurface)
                     Text("Voice audio playback (headphones recommended)")
                         .font(.system(size: 9.5))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Theme.onSurfaceVariant)
                 }
             }
             .toggleStyle(.switch)
             .controlSize(.small)
+            .tint(Theme.tertiaryGreen)
         }
-        .padding(8)
-        .background(Color.primary.opacity(0.03))
-        .cornerRadius(Theme.innerCornerRadius)
+        .padding(10)
+        .stitchCard(background: Theme.surfaceLow, cornerRadius: Theme.innerCornerRadius, borderColor: Theme.borderSubtle)
     }
-    
+
     // MARK: - Footer
     private var footerSection: some View {
         HStack {
@@ -1041,18 +1093,19 @@ public struct SettingsPopoverView: View {
                     NSWorkspace.shared.open(url)
                 }
             }
-            .font(.system(size: 10))
-            .buttonStyle(.link)
-            
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundColor(Theme.primaryLight)
+            .buttonStyle(.plain)
+
             Spacer()
-            
-            Text("MyCluely v1.2.0 • Native macOS")
-                .font(.system(size: 9.5))
-                .foregroundColor(.secondary.opacity(0.7))
+
+            Text("MyCluely · Native macOS")
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(Theme.mutedText)
         }
         .padding(.top, 2)
     }
-    
+
     private func pasteKey(to binding: Binding<String>, feedback: Binding<Bool>) {
         if let str = NSPasteboard.general.string(forType: .string) {
             let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -1,144 +1,120 @@
-"use client";
-
-import { useState, useEffect } from "react";
-
-const navLinks = [
-  { label: "Features", href: "#features" },
-  { label: "How It Works", href: "#how-it-works" },
-  { label: "Architecture", href: "#architecture" },
-  { label: "Modes & BYOK", href: "#pricing" },
-  { label: "FAQ", href: "#faq" },
-];
-
-export default function Navbar() {
-  const [scrolled, setScrolled] = useState(false);
-  const [mobileOpen, setMobileOpen] = useState(false);
-
-  useEffect(() => {
-    const handleScroll = () => setScrolled(window.scrollY > 20);
-    handleScroll();
-    window.addEventListener("scroll", handleScroll, { passive: true });
-    return () => window.removeEventListener("scroll", handleScroll);
-  }, []);
+export function Navbar({ isSubpage = false }: { isSubpage?: boolean }) {
+  const base = isSubpage ? "index.html" : "";
 
   return (
-    <nav
-      aria-label="Primary"
-      className={`fixed top-0 left-0 right-0 z-50 bg-ink transition-colors ${
-        scrolled ? "border-b border-hairline" : "border-b border-transparent"
-      }`}
-    >
-      <div className="wrap">
-        <div className="flex items-center justify-between h-16 sm:h-20">
-          {/* Logo */}
-          <a
-            href="#top"
-            className="flex items-center gap-3"
-            aria-label="MyCluely overview"
-          >
-            <span
-              className="flex items-center justify-center w-8 h-8 rounded-lg bg-accent text-ink"
-              aria-hidden="true"
-            >
-              <svg
-                className="w-4 h-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth={2.2}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M4 13v-2" />
-                <path d="M8 17V7" />
-                <path d="M12 20V4" />
-                <path d="M16 16V8" />
-                <path d="M20 13v-2" />
+    <header className="nav nav--centre">
+      <div className="wrap nav__bar">
+        <a className="skip-link" href="#top">
+          Skip to content
+        </a>
+        <a className="nav__logo" href={`${base}#top`}>
+          <span className="mark" data-mark="stack" aria-hidden="true" />
+          MyCluely
+        </a>
+        <nav className="nav__links" aria-label="Main">
+          <div className="nav__item">
+            <a className="nav__link" href={`${base}#workspace`}>
+              Workspace
+              <svg className="chev" viewBox="0 0 12 12" aria-hidden="true">
+                <path
+                  d="M3 4.5l3 3 3-3"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
               </svg>
-            </span>
-            <span className="text-lg font-bold text-paper tracking-tight">
-              MyCluely
-            </span>
-          </a>
-
-          {/* Desktop Nav */}
-          <div className="hidden md:flex items-center gap-1">
-            {navLinks.map((link) => (
-              <a
-                key={link.href}
-                href={link.href}
-                className="px-3 lg:px-4 py-2 text-sm text-muted hover:text-paper transition-colors"
-              >
-                {link.label}
-              </a>
-            ))}
-          </div>
-
-          {/* CTA */}
-          <div className="hidden md:flex items-center">
-            <a href="#get-started" className="btn btn-primary">
-              Build for macOS
             </a>
-          </div>
-
-          {/* Mobile menu button */}
-          <button
-            type="button"
-            onClick={() => setMobileOpen(!mobileOpen)}
-            className="md:hidden p-2 text-muted hover:text-paper transition-colors"
-            aria-label="Toggle menu"
-            aria-expanded={mobileOpen}
-          >
-            <svg
-              className="w-6 h-6"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-            >
-              {mobileOpen ? (
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={1.5}
-                  d="M6 18L18 6M6 6l12 12"
-                />
-              ) : (
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={1.5}
-                  d="M4 6h16M4 12h16M4 18h16"
-                />
-              )}
-            </svg>
-          </button>
-        </div>
-
-        {/* Mobile Menu */}
-        {mobileOpen && (
-          <div className="md:hidden pb-4 border-t border-hairline">
-            <div className="flex flex-col gap-1 pt-3">
-              {navLinks.map((link) => (
-                <a
-                  key={link.href}
-                  href={link.href}
-                  onClick={() => setMobileOpen(false)}
-                  className="px-2 py-2.5 text-sm text-muted hover:text-paper transition-colors"
-                >
-                  {link.label}
+            <div className="nav__menu">
+              <div className="wrap grid">
+                <div className="menu-col span-3">
+                  <p className="t-label">Windows</p>
+                  <a href={`${base}#workspace`}>
+                    Live Session
+                    <span>1020x720 workspace + meter</span>
+                  </a>
+                  <a href={`${base}#features`}>
+                    Floating HUD
+                    <span>440 pt full or 340x52 pt Pill</span>
+                  </a>
+                  <a href={`${base}#build`}>
+                    Settings Vault
+                    <span>420x640 Cmd+, panel</span>
+                  </a>
+                </div>
+                <div className="menu-col span-3">
+                  <p className="t-label">Engines</p>
+                  <a href={`${base}#modes`}>
+                    Gemini 4 Live
+                    <span>Search grounding + extended thinking</span>
+                  </a>
+                  <a href={`${base}#modes`}>
+                    OpenAI Live
+                    <span>gpt-live-1.1 to gpt-realtime-2.1</span>
+                  </a>
+                  <a href={`${base}#modes`}>
+                    OpenRouter
+                    <span>Catalog picker + online search</span>
+                  </a>
+                </div>
+                <a className="menu-card span-6" href={`${base}#features`}>
+                  <div className="panel panel--inset">
+                    <div className="stage">
+                      <div className="at-center" style={{ ["--w" as string]: "320px" }}>
+                        <div className="ui ui-panel" style={{ padding: "12px 14px" }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 500 }}>
+                            <span>Floating HUD · Cmd+Shift+H</span>
+                            <span style={{ color: "var(--u-accent-text)" }}>Hidden</span>
+                          </div>
+                          <div style={{ marginTop: "6px", color: "var(--u-muted)", fontSize: "12px" }}>
+                            NSWindow.SharingType.none · All Spaces overlay · 16 kHz unity mix
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <h3>Screen-share invisible overlay</h3>
+                  <p className="t-small muted">Toggle capture and stealth HUD globally from any call.</p>
                 </a>
-              ))}
-              <a
-                href="#get-started"
-                onClick={() => setMobileOpen(false)}
-                className="btn btn-primary mt-2 w-full"
-              >
-                Build for macOS
-              </a>
+              </div>
             </div>
           </div>
-        )}
+          <div className="nav__item">
+            <a className="nav__link" href={`${base}#features`}>
+              Features
+            </a>
+          </div>
+          <div className="nav__item">
+            <a className="nav__link" href={`${base}#build`}>
+              Architecture
+            </a>
+          </div>
+          <div className="nav__item">
+            <a className="nav__link" href={`${base}#modes`}>
+              Modes
+            </a>
+          </div>
+          <div className="nav__item">
+            <a className="nav__link" href={`${base}#faq`}>
+              FAQ
+            </a>
+          </div>
+        </nav>
+        <div className="nav__actions">
+          <a className="nav__link" href={`${base}#modes`}>
+            Models
+          </a>
+          <a className="btn btn--primary" href={`${base}#build`}>
+            Build for macOS
+          </a>
+        </div>
+        <button className="nav__toggle" type="button" aria-expanded="false" aria-label="Menu">
+          <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+            <path d="M2 5h14M2 13h14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+        </button>
       </div>
-    </nav>
+    </header>
   );
 }

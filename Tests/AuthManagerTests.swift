@@ -30,6 +30,7 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     var documentsByUid: [String: FirebaseUserDocument] = [:]
     var refreshCount = 0
     var failNextSignInError: AuthError?
+    var failNextUpsertError: AuthError?
     var deletedUids: [String] = []
 
     private func syncLocked<T>(_ body: () throws -> T) rethrows -> T {
@@ -150,7 +151,13 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     }
 
     func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String) async throws {
-        syncLocked { documentsByUid[document.uid] = document }
+        try syncLocked {
+            if let err = failNextUpsertError {
+                failNextUpsertError = nil
+                throw err
+            }
+            documentsByUid[document.uid] = document
+        }
     }
 
     func deleteUserDocument(uid: String, idToken: String) async throws {
@@ -469,6 +476,27 @@ struct AuthManagerTestsRunner {
         check(fbManagerB2.currentUser?.geminiApiKey == "fixture-synced-gemini" && fbManagerB2.currentUser?.openaiApiKey == "fixture-synced-openai" && fbManagerB2.currentUser?.openRouterApiKey == "fixture-synced-openrouter", "refreshFromCloudOnLaunch restores API keys from Firestore into memory")
         check(try fbStorageB.getAccount(byEmail: fbEmail)?.geminiApiKey == nil && fbStorageB.getAccount(byEmail: fbEmail)?.openaiApiKey == nil && fbStorageB.getAccount(byEmail: fbEmail)?.openRouterApiKey == nil, "refreshFromCloudOnLaunch keeps local storage free of API keys")
         await fbManagerB2.syncCloudState()
+        if case .synced = fbManagerB2.cloudSyncState {
+            // Expected
+        } else {
+            preconditionFailure("Cloud sync success must publish .synced state")
+        }
+
+        // Cloud sync failures must surface in cloudSyncState and recover cleanly via retryCloudSync
+        fbBackend.failNextUpsertError = .backendError("Simulated Firestore write failure")
+        await fbManagerB2.syncCloudState()
+        if case .failed(let syncMessage) = fbManagerB2.cloudSyncState {
+            check(syncMessage.contains("Simulated Firestore write failure"), "Expose cloud sync failure message")
+        } else {
+            preconditionFailure("Cloud sync failure must publish .failed state instead of failing silently")
+        }
+        await fbManagerB2.retryCloudSync()
+        if case .synced = fbManagerB2.cloudSyncState {
+            // Expected
+        } else {
+            preconditionFailure("retryCloudSync must recover cloudSyncState to .synced")
+        }
+        await fbManagerB2.waitForPendingCloudSync(timeoutSeconds: 0.5)
 
         // Google Sign-In via Firebase IdP must succeed even when a local email/password or stale Google subject account exists for the email
         let conflictingEmail = ["legacyconflict", "example.com"].joined(separator: "@")
@@ -530,6 +558,40 @@ struct AuthManagerTestsRunner {
         )
         try await fbManagerB2.signInWithGoogle(identity: googleIdentity)
         check(fbManagerB2.isAuthenticated && fbManagerB2.currentUser?.authProvider == .google, "Firebase Google signInWithIdp authenticates user")
+
+        // Multi-account Firebase signOutAsync flush + clean brand-new sign-up defaults
+        let isoSuite = "com.mycluely.firebase.isolation.\(UUID().uuidString)"
+        let isoDefaults = UserDefaults(suiteName: isoSuite)!
+        defer { isoDefaults.removePersistentDomain(forName: isoSuite) }
+        let isoStorage = AuthStorage(defaults: isoDefaults, credentials: MemoryCredentials())
+        let isoManager = AuthManager(storage: isoStorage, updatesAppState: true, firebaseBackend: fbBackend)
+        let isoState = AppState(authManager: isoManager, defaults: isoDefaults)
+        isoManager.onAuthStateChanged = { [weak isoState] (_: Bool) in
+            isoState?.synchronizeAuthentication()
+        }
+        let isoEmailA = ["iso-alpha", "example.com"].joined(separator: "@")
+        let isoEmailB = ["iso-beta", "example.com"].joined(separator: "@")
+        try await isoManager.signUpWithEmail(email: isoEmailA, password: password, confirmPassword: password, displayName: "Iso Alpha")
+        let isoUidA = isoManager.firebaseSession!.uid
+        isoState.aiProvider = .openAI
+        isoState.audioSource = .both
+        // Pending debounced cloud sync must flush when signing out via signOutAsync().
+        await isoState.signOutAsync()
+        check(!isoManager.isAuthenticated && isoState.aiProvider == .gemini && isoState.audioSource == .microphone, "signOutAsync resets AppState after flushing")
+        check(
+            fbBackend.documentsByUid[isoUidA]?.settings?.aiProvider == AIProvider.openAI.rawValue
+                && fbBackend.documentsByUid[isoUidA]?.settings?.audioSource == AudioSourceType.both.rawValue,
+            "signOutAsync flushes pending Firestore settings sync before signing out"
+        )
+        try await isoManager.signUpWithEmail(email: isoEmailB, password: password, confirmPassword: password, displayName: "Iso Beta")
+        let isoUidB = isoManager.firebaseSession!.uid
+        check(
+            fbBackend.documentsByUid[isoUidB]?.settings?.aiProvider == AIProvider.gemini.rawValue
+                && fbBackend.documentsByUid[isoUidB]?.settings?.audioSource == AudioSourceType.microphone.rawValue
+                && fbBackend.documentsByUid[isoUidB]?.settings?.geminiLiveModel == "gemini-4-live",
+            "Brand-new Firebase sign-up receives clean default settings instead of previous user's preferences"
+        )
+        check(isoState.aiProvider == .gemini && isoState.audioSource == .microphone, "Brand-new account AppState reflects clean defaults")
         let googleUid = fbManagerB2.firebaseSession!.uid
         check(fbBackend.documentsByUid[googleUid]?.authProvider == .google, "Firebase Google sign-in creates Firestore user document")
 

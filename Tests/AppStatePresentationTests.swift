@@ -71,6 +71,7 @@ struct AppStatePresentationTestsRunner {
             try testRestoredAccountKeyHydration()
             try testSignOutAndSignInSynchronization()
             try testAccountDeletionSynchronization()
+            try testMultiAccountPreferenceIsolation()
             testPermissionRoutingAndMarkdownFormatting()
             print("PASS: presentation key requirements, isolated secure edits/preferences, configuration hooks, history/sign-out, account deletion, permission routing, markdown formatting")
         } catch {
@@ -193,6 +194,13 @@ struct AppStatePresentationTestsRunner {
         check(restored.audioSource == state.audioSource && restored.aiProvider == state.aiProvider && restored.answeringMode == state.answeringMode, "Restore audio, provider, and mode from injected preferences")
         check(restored.geminiLiveModel == state.geminiLiveModel && restored.openAIModelName == state.openAIModelName && restored.modelName == state.modelName, "Restore edited models from injected preferences")
         check(restored.speakAnswersAloud == speakAnswers, "Restore speech output from injected preferences")
+
+        let legacyFixture = try PresentationFixture()
+        defer { legacyFixture.removePreferences() }
+        legacyFixture.defaults.set("gemini-3.8-live", forKey: "mycluely_gemini_live_model")
+        let upgraded = AppState(authManager: legacyFixture.manager, defaults: legacyFixture.defaults)
+        check(upgraded.geminiLiveModel == "gemini-4-live", "Migrate stored gemini-3.8-live preference automatically to gemini-4-live")
+        check(AppState.normalizeGeminiLiveModel("gemini-3.8-live-extended-thinking") == "gemini-3.8-live-extended-thinking", "Preserve gemini-3.8-live-extended-thinking preference during normalization")
     }
 
     @MainActor
@@ -262,9 +270,19 @@ struct AppStatePresentationTestsRunner {
         check(listeningRequests == 1 && !state.isListening && !state.isPaused, "Listening controls delegate session state changes to its owner")
         let active = QAItem(question: "Fixture current question")
         state.activeQA = active
-        state.history = [QAItem(question: "Fixture saved question")]
+        let savedFirst = QAItem(question: "Fixture saved question 1")
+        let savedSecond = QAItem(question: "Fixture saved question 2")
+        state.history = [savedFirst, savedSecond]
+        state.deleteHistoryItem(id: savedFirst.id)
+        check(state.history.count == 1 && state.history.first?.id == savedSecond.id && state.activeQA?.id == active.id, "Deleting one history item preserves remaining history and activeQA")
         state.clearHistory()
         check(state.history.isEmpty && state.activeQA?.id == active.id, "Clearing Recent Answers must preserve the active session answer")
+
+        var manualPrompts: [String] = []
+        state.onManualQuestionRequested = { manualPrompts.append($0) }
+        state.submitManualQuestion("   ")
+        state.submitManualQuestion("  How does Raft handle split brain?  ")
+        check(manualPrompts == ["How does Raft handle split brain?"], "Manual question submission trims whitespace and skips blank prompts")
     }
 
     @MainActor
@@ -305,6 +323,7 @@ struct AppStatePresentationTestsRunner {
         state.history = [QAItem(question: "Fixture old saved question", answer: "Fixture old saved answer", status: .completed)]
         state.isListening = true
         state.isPaused = true
+        state.sessionStartedAt = Date()
         state.liveStreamingStatus = "Fixture old active status"
         state.audioLevel = 0.6
         state.permissionMessage = "Fixture old permission message"
@@ -315,7 +334,7 @@ struct AppStatePresentationTestsRunner {
     @MainActor
     private static func checkAccountPresentationCleared(_ state: AppState) {
         check(state.liveTranscript.isEmpty && state.activeQA == nil && state.history.isEmpty, "An account transition must remove the previous account's speech and answers")
-        check(!state.isListening && !state.isPaused && state.audioLevel == 0, "An account transition must clear listening and meter state")
+        check(!state.isListening && !state.isPaused && state.audioLevel == 0 && state.sessionStartedAt == nil, "An account transition must clear listening, timer, and meter state")
         check(state.liveStreamingStatus != "Fixture old active status" && state.permissionMessage == nil, "An account transition must clear previous connection and permission messages")
         check(!state.showHistory && !state.showSettings, "An account transition must clear inline account presentation")
     }
@@ -418,7 +437,7 @@ struct AppStatePresentationTestsRunner {
         ))
         check(state.apiKey == newGeminiFixtureKey && state.openAIApiKey == newOpenAIFixtureKey, "Load and normalize both keys from the newly authenticated profile")
         check(stops == 1 && starts == 0 && configurationRequests == 0 && hydrationWrites == 0, "Profile hydration must stop the old owner without starting or saving a session")
-        check(state.audioSource == .systemAudio && state.answeringMode == .localSTT && state.aiProvider == .openAI, "An account change must preserve application preferences")
+        check(state.audioSource == .microphone && state.answeringMode == .liveStreaming && state.aiProvider == .gemini, "Switching to another account must isolate previous account preferences and load clean defaults")
     }
 
     @MainActor
@@ -470,6 +489,78 @@ struct AppStatePresentationTestsRunner {
         check(try fixture.storage.getAccount(byEmail: email) == nil && fixture.storage.getActiveSessionEmail() == nil, "Deleting an account removes stored credentials and active session")
         checkAccountPresentationCleared(state)
         check(state.apiKey.isEmpty && state.openAIApiKey.isEmpty, "Deleting an account clears hydrated API keys")
+    }
+
+    @MainActor
+    private static func testMultiAccountPreferenceIsolation() throws {
+        let fixture = try PresentationFixture(authenticated: false)
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+        let accountA = GoogleUserIdentity(
+            email: ["multi-alpha", "example.com"].joined(separator: "@"),
+            displayName: "Account Alpha",
+            subjectId: "multi-alpha-sub"
+        )
+        let accountB = GoogleUserIdentity(
+            email: ["multi-beta", "example.com"].joined(separator: "@"),
+            displayName: "Account Beta",
+            subjectId: "multi-beta-sub"
+        )
+
+        // Seed legacy unscoped preferences to verify only the first migrating account claims them.
+        fixture.defaults.set(AudioSourceType.systemAudio.rawValue, forKey: "mycluely_audio_source")
+        try fixture.manager.authenticateWithGoogle(identity: accountA)
+        check(state.audioSource == .systemAudio, "First existing account inherits pre-scoping legacy preferences")
+
+        state.audioSource = .both
+        state.aiProvider = .openRouter
+        state.answeringMode = .localSTT
+        state.openRouterModelName = "perplexity/sonar-pro"
+        state.hudAnchorPosition = .topCenter
+        state.hudBackdropOpacity = 0.62
+        state.hudShowInAllSpaces = false
+        state.hudExcludeFromScreenShare = false
+
+        let storedKeys = fixture.defaults.dictionaryRepresentation().keys
+        check(!storedKeys.contains(where: { $0.contains("multi-alpha") }), "Scoped UserDefaults keys must hash account emails instead of storing raw emails")
+
+        state.signOut()
+        check(
+            state.audioSource == .microphone && state.aiProvider == .gemini && state.answeringMode == .liveStreaming
+                && state.hudAnchorPosition == .topRight && state.hudShowInAllSpaces && state.hudExcludeFromScreenShare,
+            "Signing out resets in-memory preferences to clean defaults"
+        )
+
+        try fixture.manager.authenticateWithGoogle(identity: accountB)
+        check(
+            state.audioSource == .microphone && state.aiProvider == .gemini && state.answeringMode == .liveStreaming
+                && state.openRouterModelName == "openrouter/auto" && state.hudAnchorPosition == .topRight
+                && abs(state.hudBackdropOpacity - 0.88) < 0.001 && state.hudShowInAllSpaces && state.hudExcludeFromScreenShare,
+            "Second account must start with clean defaults instead of inheriting Account A or legacy preferences"
+        )
+
+        state.audioSource = .systemAudio
+        state.hudAnchorPosition = .floatingFree
+        state.signOut()
+
+        try fixture.manager.authenticateWithGoogle(identity: accountA)
+        check(
+            state.audioSource == .both && state.aiProvider == .openRouter && state.openRouterModelName == "perplexity/sonar-pro"
+                && state.hudAnchorPosition == .topCenter && abs(state.hudBackdropOpacity - 0.62) < 0.001
+                && !state.hudShowInAllSpaces && !state.hudExcludeFromScreenShare,
+            "Signing back into Account A restores its exact scoped preferences and HUD settings"
+        )
+
+        try state.deleteAccount()
+        let scopeA = AppState.preferenceScope(forEmail: accountA.email)
+        let keysAfterDelete = fixture.defaults.dictionaryRepresentation().keys
+        check(!keysAfterDelete.contains(where: { $0.contains(scopeA) }), "Deleting Account A wipes its scoped preferences from UserDefaults")
+
+        try fixture.manager.authenticateWithGoogle(identity: accountB)
+        check(
+            state.audioSource == .systemAudio && state.hudAnchorPosition == .floatingFree,
+            "Deleting Account A preserves Account B's scoped preferences"
+        )
     }
 
     @MainActor
