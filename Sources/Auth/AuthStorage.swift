@@ -9,6 +9,7 @@ public final class AuthStorage: @unchecked Sendable {
     private let credentials: any CredentialStore
     private let accountsKey = "mycluely_registered_accounts_v1"
     private let secureAccountsKey = "registered_accounts_v2"
+    private let firebaseAccountsKey = "firebase_accounts_v1"
     private let activeSessionKey = "mycluely_active_session_email_v1"
     private let firebaseSessionKey = "firebase_auth_session_v1"
     private let googleClientIdKey = "mycluely_google_oauth_client_id"
@@ -153,6 +154,36 @@ public final class AuthStorage: @unchecked Sendable {
             var accounts = try loadAccountsInternal()
             accounts.removeValue(forKey: email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             try writeVerified(secureAccountsKey, data: JSONEncoder().encode(accounts))
+        }
+    }
+
+    private func loadFirebaseAccountsInternal() throws -> [String: StoredUserAccount] {
+        try migrateInternal()
+        guard let data = try credentials.read(firebaseAccountsKey) else { return [:] }
+        return try JSONDecoder().decode([String: StoredUserAccount].self, from: data)
+    }
+
+    public func loadFirebaseAccounts() throws -> [String: StoredUserAccount] {
+        try queue.sync { try loadFirebaseAccountsInternal() }
+    }
+
+    public func saveFirebaseAccount(_ account: StoredUserAccount) throws {
+        try queue.sync {
+            var accounts = try loadFirebaseAccountsInternal()
+            accounts[account.id] = account
+            try writeVerified(firebaseAccountsKey, data: JSONEncoder().encode(accounts))
+        }
+    }
+
+    public func getFirebaseAccount(byUid uid: String) throws -> StoredUserAccount? {
+        try loadFirebaseAccounts()[uid]
+    }
+
+    public func deleteFirebaseAccount(uid: String) throws {
+        try queue.sync {
+            var accounts = try loadFirebaseAccountsInternal()
+            accounts.removeValue(forKey: uid)
+            try writeVerified(firebaseAccountsKey, data: JSONEncoder().encode(accounts))
         }
     }
 

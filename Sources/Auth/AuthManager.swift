@@ -59,24 +59,63 @@ public final class AuthManager: ObservableObject {
         self.updatesAppState = updatesAppState
         self.firebaseBackend = firebaseBackend
         do {
-            if let email = try storage.getActiveSessionEmail(),
-               var account = try storage.getAccount(byEmail: email) {
+            if let email = try storage.getActiveSessionEmail() {
                 if firebaseBackend != nil {
-                    if account.geminiApiKey != nil || account.openaiApiKey != nil || account.openRouterApiKey != nil || account.passwordHash != nil || account.salt != nil {
-                        account.geminiApiKey = nil
-                        account.openaiApiKey = nil
-                        account.openRouterApiKey = nil
-                        account.passwordHash = nil
-                        account.salt = nil
-                        try? storage.saveAccount(account)
+                    let savedSession = try? storage.getFirebaseSession()
+                    let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let restoredAccount: StoredUserAccount?
+                    if let fbSession = savedSession,
+                       fbSession.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedEmail {
+                        if let uidAccount = try storage.getFirebaseAccount(byUid: fbSession.uid) {
+                            restoredAccount = uidAccount
+                        } else if var emailAccount = try storage.getAccount(byEmail: email),
+                                  emailAccount.id == fbSession.uid {
+                            if emailAccount.geminiApiKey != nil || emailAccount.openaiApiKey != nil || emailAccount.openRouterApiKey != nil || emailAccount.passwordHash != nil || emailAccount.salt != nil {
+                                emailAccount.geminiApiKey = nil
+                                emailAccount.openaiApiKey = nil
+                                emailAccount.openRouterApiKey = nil
+                                emailAccount.passwordHash = nil
+                                emailAccount.salt = nil
+                                try? storage.saveAccount(emailAccount)
+                            }
+                            restoredAccount = emailAccount
+                        } else {
+                            restoredAccount = StoredUserAccount(
+                                id: fbSession.uid,
+                                email: fbSession.email,
+                                displayName: fbSession.displayName,
+                                avatarUrl: fbSession.avatarUrl,
+                                authProvider: fbSession.authProvider
+                            )
+                        }
+                    } else if var emailAccount = try storage.getAccount(byEmail: email) {
+                        if emailAccount.geminiApiKey != nil || emailAccount.openaiApiKey != nil || emailAccount.openRouterApiKey != nil || emailAccount.passwordHash != nil || emailAccount.salt != nil {
+                            emailAccount.geminiApiKey = nil
+                            emailAccount.openaiApiKey = nil
+                            emailAccount.openRouterApiKey = nil
+                            emailAccount.passwordHash = nil
+                            emailAccount.salt = nil
+                            try? storage.saveAccount(emailAccount)
+                        }
+                        restoredAccount = emailAccount
+                    } else {
+                        restoredAccount = nil
                     }
-                    try? storage.purgeLegacyKeys()
+                    if let account = restoredAccount {
+                        try? storage.purgeLegacyKeys()
+                        self.currentUser = account.toProfile()
+                        self.isAuthenticated = true
+                        self.sessionID = UUID()
+                        self.lastKnownCreatedAt = account.createdAt
+                        self.firebaseSession = savedSession
+                    }
+                } else if let account = try storage.getAccount(byEmail: email) {
+                    self.currentUser = account.toProfile()
+                    self.isAuthenticated = true
+                    self.sessionID = UUID()
+                    self.lastKnownCreatedAt = account.createdAt
+                    self.firebaseSession = nil
                 }
-                self.currentUser = account.toProfile()
-                self.isAuthenticated = true
-                self.sessionID = UUID()
-                self.lastKnownCreatedAt = account.createdAt
-                self.firebaseSession = try? storage.getFirebaseSession()
             }
         } catch {
             self.errorMessage = CredentialStorageError.unavailable.localizedDescription
@@ -231,11 +270,28 @@ public final class AuthManager: ObservableObject {
         if let backend = firebaseBackend {
             do {
                 let session = try await backend.signIn(email: trimmedEmail, password: password)
-                let existingLocal = try? storage.getAccount(byEmail: session.email)
+                let candidateLocal = try? storage.getAccount(byEmail: session.email)
+                let verifiedLocal: StoredUserAccount?
+                if let existingLocal = candidateLocal, existingLocal.authProvider == .emailPassword {
+                    if existingLocal.id == session.uid {
+                        verifiedLocal = existingLocal
+                    } else if let salt = existingLocal.salt,
+                              let expectedHash = existingLocal.passwordHash {
+                        let storageRef = self.storage
+                        let passwordMatches = (try? await Task.detached(priority: .userInitiated) {
+                            try storageRef.verifyPassword(password, salt: salt, expectedHash: expectedHash)
+                        }.value) ?? false
+                        verifiedLocal = passwordMatches ? existingLocal : nil
+                    } else {
+                        verifiedLocal = nil
+                    }
+                } else {
+                    verifiedLocal = nil
+                }
                 try await completeFirebaseSignIn(
                     session: session,
                     backend: backend,
-                    localAccountOverride: existingLocal,
+                    localAccountOverride: verifiedLocal,
                     googleSubjectId: nil
                 )
             } catch let error as AuthError {
@@ -324,13 +380,11 @@ public final class AuthManager: ObservableObject {
                 )
                 let candidateLocal = try? storage.getAccount(byEmail: session.email)
                 let compatibleLocal: StoredUserAccount? = {
-                    guard let existing = candidateLocal else { return nil }
+                    guard let existing = candidateLocal, existing.authProvider == .google else { return nil }
                     if existing.id == session.uid { return existing }
-                    if existing.authProvider == .google {
-                        let boundSubject = existing.googleSubjectId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        if boundSubject.isEmpty || boundSubject == trimmedSubject {
-                            return existing
-                        }
+                    let boundSubject = existing.googleSubjectId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !boundSubject.isEmpty && boundSubject == trimmedSubject {
+                        return existing
                     }
                     return nil
                 }()
@@ -378,15 +432,11 @@ public final class AuthManager: ObservableObject {
                 self.errorMessage = error.localizedDescription
                 throw error
             }
-            if let existingSubject = existing.googleSubjectId, !existingSubject.isEmpty {
-                guard existingSubject == trimmedSubject else {
-                    let error = AuthError.googleAuthFailed("This email belongs to a different local account. Sign in with its original method.")
-                    self.errorMessage = error.localizedDescription
-                    throw error
-                }
-            } else {
-                // Pre-PKCE migrated Google account: bind verified Google subject ID on first PKCE sign-in.
-                existing.googleSubjectId = trimmedSubject
+            let boundSubject = existing.googleSubjectId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !boundSubject.isEmpty, boundSubject == trimmedSubject else {
+                let error = AuthError.googleAuthFailed("This email belongs to an unverified or different local Google account and cannot be linked by email.")
+                self.errorMessage = error.localizedDescription
+                throw error
             }
             existing.lastLoginAt = Date()
             if existing.displayName.isEmpty || existing.displayName == existing.email {
@@ -530,7 +580,16 @@ public final class AuthManager: ObservableObject {
         try await backend.upsertUserDocument(document, idToken: session.idToken)
 
         try storage.saveFirebaseSession(session)
-        try storage.saveAccount(localStorageAccount)
+        try storage.saveFirebaseAccount(localStorageAccount)
+        let existingLocalAtEmail = try? storage.getAccount(byEmail: session.email)
+        let shouldUpdateLocalRecord: Bool = {
+            guard let existing = existingLocalAtEmail else { return true }
+            if localAccountOverride != nil { return true }
+            return existing.id == session.uid && existing.authProvider == session.authProvider
+        }()
+        if shouldUpdateLocalRecord {
+            try storage.saveAccount(localStorageAccount)
+        }
         try? storage.purgeLegacyKeys()
         try storage.saveActiveSession(email: session.email)
 
@@ -619,6 +678,7 @@ public final class AuthManager: ObservableObject {
                         keyChanged = true
                     }
                     if var existingAccount = try? storage.getAccount(byEmail: currentEmail),
+                       existingAccount.id == activeUser.id,
                        (existingAccount.geminiApiKey != nil || existingAccount.openaiApiKey != nil || existingAccount.openRouterApiKey != nil || existingAccount.passwordHash != nil || existingAccount.salt != nil) {
                         existingAccount.geminiApiKey = nil
                         existingAccount.openaiApiKey = nil
@@ -771,7 +831,7 @@ public final class AuthManager: ObservableObject {
             case .openAI: try storage.updateOpenAIApiKey(forEmail: email, apiKey: trimmed)
             case .openRouter: try storage.updateOpenRouterApiKey(forEmail: email, apiKey: trimmed)
             }
-        } else {
+        } else if (try? storage.getAccount(byEmail: email))?.id == currentUser?.id {
             switch provider {
             case .gemini: try? storage.updateGeminiApiKey(forEmail: email, apiKey: "")
             case .openAI: try? storage.updateOpenAIApiKey(forEmail: email, apiKey: "")
@@ -847,12 +907,17 @@ public final class AuthManager: ObservableObject {
             targetAppState.onSessionStopRequested?()
         }
         do {
-            try storage.deleteAccount(email: email)
+            if firebaseBackend != nil, let uid = currentUser?.id {
+                try storage.deleteFirebaseAccount(uid: uid)
+            }
+            if firebaseBackend == nil || (try? storage.getAccount(byEmail: email))?.id == currentUser?.id {
+                try storage.deleteAccount(email: email)
+            }
         } catch {
             self.errorMessage = CredentialStorageError.unavailable.localizedDescription
             throw error
         }
-        if (try? storage.loadAccounts().isEmpty) == true {
+        if (try? storage.loadAccounts().isEmpty) == true && (try? storage.loadFirebaseAccounts().isEmpty) == true {
             try? storage.purgeLegacyKeys()
         }
         if updatesAppState {
@@ -876,12 +941,17 @@ public final class AuthManager: ObservableObject {
             try await backend.deleteAuthAccount(idToken: activeSession.idToken)
         }
         do {
-            try storage.deleteAccount(email: email)
+            if firebaseBackend != nil, let uid = currentUser?.id {
+                try storage.deleteFirebaseAccount(uid: uid)
+            }
+            if firebaseBackend == nil || (try? storage.getAccount(byEmail: email))?.id == currentUser?.id {
+                try storage.deleteAccount(email: email)
+            }
         } catch {
             self.errorMessage = CredentialStorageError.unavailable.localizedDescription
             throw error
         }
-        if (try? storage.loadAccounts().isEmpty) == true {
+        if (try? storage.loadAccounts().isEmpty) == true && (try? storage.loadFirebaseAccounts().isEmpty) == true {
             try? storage.purgeLegacyKeys()
         }
         if updatesAppState {

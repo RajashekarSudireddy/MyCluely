@@ -333,7 +333,7 @@ struct AuthManagerTestsRunner {
         }
         print("PASS: OAuth callback scheme/path/state/error validation")
 
-        // Pre-PKCE legacy Google account (googleSubjectId == nil) verified re-binding
+        // Pre-PKCE legacy Google account (googleSubjectId == nil or empty) must be rejected instead of silently linked by email
         let legacyGoogleEmail = ["legacy-google", "example.com"].joined(separator: "@")
         try storage.saveAccount(StoredUserAccount(
             email: legacyGoogleEmail,
@@ -356,24 +356,63 @@ struct AuthManagerTestsRunner {
             preconditionFailure("Unverified Google OAuth must not bind legacy subject")
         } catch AuthError.googleAuthFailed { }
         check(try storage.getAccount(byEmail: legacyGoogleEmail)?.googleSubjectId == nil, "Unverified attempt leaves legacy subject unbound")
-        try manager.authenticateWithGoogle(identity: GoogleUserIdentity(
-            email: legacyGoogleEmail,
-            displayName: "Verified Google User",
-            subjectId: "verified-google-sub",
-            emailVerified: true
-        ))
-        check(manager.isAuthenticated && manager.currentUser?.geminiApiKey == "fixture-legacy-google-gemini", "Verified Google OAuth restores legacy account keys")
-        check(try storage.getAccount(byEmail: legacyGoogleEmail)?.googleSubjectId == "verified-google-sub", "Verified Google OAuth binds subject ID on legacy Google account")
         do {
             try manager.authenticateWithGoogle(identity: GoogleUserIdentity(
                 email: legacyGoogleEmail,
+                displayName: "Verified Google User",
+                subjectId: "verified-google-sub",
+                emailVerified: true
+            ))
+            preconditionFailure("Pre-PKCE Google account with nil googleSubjectId must be rejected instead of silently bound by email")
+        } catch AuthError.googleAuthFailed { }
+        check(try storage.getAccount(byEmail: legacyGoogleEmail)?.googleSubjectId == nil, "Rejected pre-PKCE nil-subject account must remain unbound")
+        check(!manager.isAuthenticated || manager.currentUser?.email != legacyGoogleEmail, "Rejected pre-PKCE nil-subject account must not authenticate")
+
+        let emptySubGoogleEmail = ["empty-sub-google", "example.com"].joined(separator: "@")
+        try storage.saveAccount(StoredUserAccount(
+            email: emptySubGoogleEmail,
+            displayName: "Empty Subject Google",
+            authProvider: .google,
+            googleSubjectId: "   ",
+            geminiApiKey: "fixture-empty-sub-gemini"
+        ))
+        do {
+            try manager.authenticateWithGoogle(identity: GoogleUserIdentity(
+                email: emptySubGoogleEmail,
+                displayName: "Verified Google User",
+                subjectId: "verified-google-sub",
+                emailVerified: true
+            ))
+            preconditionFailure("Local Google account with empty/whitespace googleSubjectId must be rejected")
+        } catch AuthError.googleAuthFailed { }
+        check(try storage.getAccount(byEmail: emptySubGoogleEmail)?.googleSubjectId == "   ", "Rejected empty-subject Google account must remain untouched")
+
+        // Properly bound local Google account succeeds for matching subject and rejects mismatched subject
+        let boundGoogleEmail = ["bound-google", "example.com"].joined(separator: "@")
+        try storage.saveAccount(StoredUserAccount(
+            email: boundGoogleEmail,
+            displayName: "Bound Google User",
+            authProvider: .google,
+            googleSubjectId: "verified-google-sub",
+            geminiApiKey: "fixture-bound-google-gemini"
+        ))
+        try manager.authenticateWithGoogle(identity: GoogleUserIdentity(
+            email: boundGoogleEmail,
+            displayName: "Bound Google User",
+            subjectId: "verified-google-sub",
+            emailVerified: true
+        ))
+        check(manager.isAuthenticated && manager.currentUser?.geminiApiKey == "fixture-bound-google-gemini", "Bound local Google account authenticates for matching verified subject")
+        do {
+            try manager.authenticateWithGoogle(identity: GoogleUserIdentity(
+                email: boundGoogleEmail,
                 displayName: "Different Subject",
                 subjectId: "different-google-sub",
                 emailVerified: true
             ))
             preconditionFailure("Bound Google subject must reject mismatched subject IDs")
         } catch AuthError.googleAuthFailed { }
-        print("PASS: legacy Google subject binding on verified OAuth and mismatch rejection")
+        print("PASS: pre-PKCE nil/empty Google subject rejection, bound subject sign-in, and mismatch rejection")
 
         // Account deletion & Keychain/session wipe + updatesAppState: true synchronization
         let liveSuiteName = suiteName + ".live-appstate"
@@ -561,7 +600,7 @@ struct AuthManagerTestsRunner {
         }
         await fbManagerB2.waitForPendingCloudSync(timeoutSeconds: 0.5)
 
-        // Google Sign-In via Firebase IdP must succeed even when a local email/password or stale Google subject account exists for the email
+        // Google Sign-In via Firebase IdP must succeed cleanly without leaking keys or clobbering unrelated local accounts
         let conflictingEmail = ["legacyconflict", "example.com"].joined(separator: "@")
         let conflictIdTok1 = ["mock", "google", "id", "conflict"].joined(separator: "-")
         let conflictAccTok1 = ["mock", "google", "acc", "conflict"].joined(separator: "-")
@@ -583,9 +622,12 @@ struct AuthManagerTestsRunner {
             idToken: conflictIdTok1,
             accessToken: conflictAccTok1
         ))
-        check(fbManagerB2.isAuthenticated && fbManagerB2.currentUser?.authProvider == .google, "Firebase Google sign-in upgrades conflicting local email/password account")
-        check(fbManagerB2.currentUser?.geminiApiKey == nil, "Upgrading conflicting local account does not leak old local keys")
-        check(try fbStorageB.getAccount(byEmail: conflictingEmail)?.authProvider == .google && fbStorageB.getAccount(byEmail: conflictingEmail)?.googleSubjectId == "fb-google-sub-conflict", "Upgraded local storage entry reflects verified Google account")
+        check(fbManagerB2.isAuthenticated && fbManagerB2.currentUser?.authProvider == .google, "Firebase Google sign-in succeeds alongside unrelated local email/password account")
+        check(fbManagerB2.currentUser?.geminiApiKey == nil, "Conflicting local email/password keys must not leak into Google session")
+        check(try fbStorageB.getFirebaseAccount(byUid: fbManagerB2.firebaseSession!.uid)?.authProvider == .google && fbStorageB.getFirebaseAccount(byUid: fbManagerB2.firebaseSession!.uid)?.googleSubjectId == "fb-google-sub-conflict", "UID-isolated Firebase account entry reflects verified Google account")
+        check(try fbStorageB.getAccount(byEmail: conflictingEmail)?.authProvider == .emailPassword && fbStorageB.getAccount(byEmail: conflictingEmail)?.geminiApiKey == "stale-local-gemini-key", "Unrelated local email/password record is not clobbered by Firebase Google sign-in")
+        let relaunchedConflictGoogle = AuthManager(storage: fbStorageB, updatesAppState: false, firebaseBackend: fbBackend)
+        check(relaunchedConflictGoogle.isAuthenticated && relaunchedConflictGoogle.currentUser?.authProvider == .google && relaunchedConflictGoogle.currentUser?.id == fbManagerB2.firebaseSession?.uid, "Launch restore restores UID-isolated Firebase Google account cleanly")
 
         try fbStorageB.saveAccount(StoredUserAccount(
             email: conflictingEmail,
@@ -602,8 +644,9 @@ struct AuthManagerTestsRunner {
             idToken: conflictIdTok2,
             accessToken: conflictAccTok2
         ))
-        check(fbManagerB2.isAuthenticated && fbManagerB2.currentUser?.geminiApiKey == nil, "Firebase Google sign-in replaces mismatched stale local Google subject without leaking stale keys")
-        check(try fbStorageB.getAccount(byEmail: conflictingEmail)?.googleSubjectId == "fb-google-sub-conflict-2", "Updated local storage entry holds new verified Google subject")
+        check(fbManagerB2.isAuthenticated && fbManagerB2.currentUser?.geminiApiKey == nil, "Firebase Google sign-in ignores mismatched stale local Google subject without leaking stale keys")
+        check(try fbStorageB.getFirebaseAccount(byUid: fbManagerB2.firebaseSession!.uid)?.googleSubjectId == "fb-google-sub-conflict-2", "UID-isolated Firebase account holds new verified Google subject")
+        check(try fbStorageB.getAccount(byEmail: conflictingEmail)?.googleSubjectId == "old-stale-subject", "Unrelated local stale-subject Google record is not clobbered")
 
         // Google Sign-In via Firebase IdP
         let fbGoogleEmail = ["fbgoogle", "example.com"].joined(separator: "@")
@@ -1195,5 +1238,158 @@ struct AuthManagerTestsRunner {
         }
         check(unverifiedLaunchManager.currentUser?.geminiApiKey == nil, "Unverified launch session must not hydrate cloud credentials")
         print("PASS: Firebase email verification gating, pre-hijack & poisoned cloudDoc rejection, and EncryptedCloudCredentials v2 GCM AAD + v1 compatibility")
+
+        // Regression suite (Fix 3): verified local account migration (F-0e2810b153) and empty Google subject rejection (F-39b3a1e796)
+        let migSuite = suiteName + ".fix3-migration"
+        let migDefaults = UserDefaults(suiteName: migSuite)!
+        defer { migDefaults.removePersistentDomain(forName: migSuite) }
+        let migCreds = MemoryCredentials()
+        let migStorage = AuthStorage(defaults: migDefaults, credentials: migCreds)
+        let migBackend = MockFirebaseBackend()
+        let migManager = AuthManager(storage: migStorage, updatesAppState: false, firebaseBackend: migBackend)
+
+        // (a) Firebase signInWithEmail with an unmigrated local email/password account whose local password differs must NOT steal keys or clobber the local account
+        let mismatchPwEmail = ["mismatch-local", "example.com"].joined(separator: "@")
+        let victimLocalPw = ["victim", "local", "pass", "123"].joined(separator: "-")
+        let attackerFbPw = ["attacker", "fb", "pass", "456"].joined(separator: "-")
+        let victimSalt = try migStorage.generateSalt()
+        let victimHash = try migStorage.hashPassword(victimLocalPw, salt: victimSalt)
+        try migStorage.saveAccount(StoredUserAccount(
+            id: "local-victim-id-1",
+            email: mismatchPwEmail,
+            displayName: "Victim Local",
+            authProvider: .emailPassword,
+            passwordHash: victimHash,
+            salt: victimSalt,
+            geminiApiKey: "victim-local-gemini-secret",
+            openaiApiKey: "victim-local-openai-secret",
+            openRouterApiKey: "victim-local-openrouter-secret"
+        ))
+        do {
+            try await migManager.signUpWithEmail(email: mismatchPwEmail, password: attackerFbPw, confirmPassword: attackerFbPw, displayName: "Attacker FB")
+            preconditionFailure("Expected emailVerificationRequired")
+        } catch AuthError.emailVerificationRequired { }
+        migBackend.markEmailVerified(mismatchPwEmail)
+        try await migManager.signInWithEmail(email: mismatchPwEmail, password: attackerFbPw)
+        check(migManager.isAuthenticated, "Firebase sign-in succeeds with its own credentials")
+        check(migManager.currentUser?.geminiApiKey == nil && migManager.currentUser?.openaiApiKey == nil && migManager.currentUser?.openRouterApiKey == nil, "Mismatched local password must not leak local BYOK keys into Firebase session")
+        let mismatchFbUid = migManager.firebaseSession!.uid
+        let mismatchCloudDecrypted = try migBackend.documentsByUid[mismatchFbUid]?.encryptedCredentials?.decrypt(uid: mismatchFbUid, projectId: migBackend.projectId)
+        check(mismatchCloudDecrypted?.geminiApiKey == nil && mismatchCloudDecrypted?.openaiApiKey == nil && mismatchCloudDecrypted?.openRouterApiKey == nil, "Mismatched local password must not exfiltrate local BYOK keys to Firestore")
+        let preservedVictimLocal = try migStorage.getAccount(byEmail: mismatchPwEmail)
+        check(preservedVictimLocal?.id == "local-victim-id-1" && preservedVictimLocal?.geminiApiKey == "victim-local-gemini-secret" && preservedVictimLocal?.passwordHash == victimHash, "Unrelated local account must not be clobbered in registered_accounts_v2")
+        // Verify launch restore still restores the Firebase account cleanly and does not scrub the preserved offline account
+        let migRelaunch = AuthManager(storage: migStorage, updatesAppState: false, firebaseBackend: migBackend)
+        check(migRelaunch.isAuthenticated && migRelaunch.currentUser?.id == mismatchFbUid && migRelaunch.currentUser?.geminiApiKey == nil, "Launch restore loads UID-isolated Firebase account cleanly")
+        check(try migStorage.getAccount(byEmail: mismatchPwEmail)?.geminiApiKey == "victim-local-gemini-secret", "Launch restore must not scrub unrelated offline local account")
+        try migManager.saveGeminiApiKey("fb-own-key")
+        check(try migStorage.getAccount(byEmail: mismatchPwEmail)?.geminiApiKey == "victim-local-gemini-secret", "Saving Firebase key must not scrub unrelated offline local account")
+
+        // (b) Firebase signInWithEmail against a local Google account must NOT steal local Google keys or clobber it
+        let localGoogleCollisionEmail = ["local-google-collision", "example.com"].joined(separator: "@")
+        try migStorage.saveAccount(StoredUserAccount(
+            id: "local-google-id-2",
+            email: localGoogleCollisionEmail,
+            displayName: "Local Google Owner",
+            authProvider: .google,
+            googleSubjectId: "bound-local-google-sub",
+            geminiApiKey: "local-google-gemini-secret"
+        ))
+        do {
+            try await migManager.signUpWithEmail(email: localGoogleCollisionEmail, password: attackerFbPw, confirmPassword: attackerFbPw, displayName: "FB Email")
+            preconditionFailure("Expected emailVerificationRequired")
+        } catch AuthError.emailVerificationRequired { }
+        migBackend.markEmailVerified(localGoogleCollisionEmail)
+        try await migManager.signInWithEmail(email: localGoogleCollisionEmail, password: attackerFbPw)
+        check(migManager.currentUser?.geminiApiKey == nil, "Firebase email sign-in must not steal local Google account keys")
+        let googleCollUid = migManager.firebaseSession!.uid
+        let googleCollCloudDecrypted = try migBackend.documentsByUid[googleCollUid]?.encryptedCredentials?.decrypt(uid: googleCollUid, projectId: migBackend.projectId)
+        check(googleCollCloudDecrypted?.geminiApiKey == nil, "Firebase email sign-in must not upload local Google account keys to Firestore")
+        check(try migStorage.getAccount(byEmail: localGoogleCollisionEmail)?.authProvider == .google && migStorage.getAccount(byEmail: localGoogleCollisionEmail)?.geminiApiKey == "local-google-gemini-secret", "Firebase email sign-in must not clobber local Google account")
+
+        // (c) Firebase signInWithEmail with MATCHING local password DOES migrate keys cleanly and scrubs local secrets
+        let matchingPwEmail = ["matching-local", "example.com"].joined(separator: "@")
+        let sharedOwnerPw = ["owner", "shared", "pass", "789"].joined(separator: "-")
+        let ownerSalt = try migStorage.generateSalt()
+        let ownerHash = try migStorage.hashPassword(sharedOwnerPw, salt: ownerSalt)
+        try migStorage.saveAccount(StoredUserAccount(
+            id: "local-owner-id-3",
+            email: matchingPwEmail,
+            displayName: "Verified Owner",
+            authProvider: .emailPassword,
+            passwordHash: ownerHash,
+            salt: ownerSalt,
+            geminiApiKey: "owner-migrated-gemini",
+            openaiApiKey: "owner-migrated-openai",
+            openRouterApiKey: "owner-migrated-openrouter"
+        ))
+        do {
+            try await migManager.signUpWithEmail(email: matchingPwEmail, password: sharedOwnerPw, confirmPassword: sharedOwnerPw, displayName: "Verified Owner")
+            preconditionFailure("Expected emailVerificationRequired")
+        } catch AuthError.emailVerificationRequired { }
+        migBackend.markEmailVerified(matchingPwEmail)
+        try await migManager.signInWithEmail(email: matchingPwEmail, password: sharedOwnerPw)
+        check(
+            migManager.currentUser?.geminiApiKey == "owner-migrated-gemini"
+                && migManager.currentUser?.openaiApiKey == "owner-migrated-openai"
+                && migManager.currentUser?.openRouterApiKey == "owner-migrated-openrouter",
+            "Firebase signInWithEmail with verified matching local password must migrate local BYOK keys"
+        )
+        let matchingFbUid = migManager.firebaseSession!.uid
+        let migratedCloudDecrypted = try migBackend.documentsByUid[matchingFbUid]?.encryptedCredentials?.decrypt(uid: matchingFbUid, projectId: migBackend.projectId)
+        check(
+            migratedCloudDecrypted?.geminiApiKey == "owner-migrated-gemini"
+                && migratedCloudDecrypted?.openaiApiKey == "owner-migrated-openai"
+                && migratedCloudDecrypted?.openRouterApiKey == "owner-migrated-openrouter",
+            "Migrated local BYOK keys must sync encrypted to Firestore"
+        )
+        let scrubbedLocal = try migStorage.getAccount(byEmail: matchingPwEmail)
+        check(scrubbedLocal?.id == matchingFbUid && scrubbedLocal?.geminiApiKey == nil && scrubbedLocal?.passwordHash == nil, "Migrated local account secrets must be scrubbed after verified migration")
+
+        // (d) Firebase signInWithGoogle rejects pre-PKCE nil/empty googleSubjectId local records (no key migration, no clobber) while migrating matching non-empty subject
+        let fbPrePkceEmail = ["fb-pre-pkce", "example.com"].joined(separator: "@")
+        try migStorage.saveAccount(StoredUserAccount(
+            id: "pre-pkce-local-id",
+            email: fbPrePkceEmail,
+            displayName: "Pre-PKCE Google",
+            authProvider: .google,
+            googleSubjectId: nil,
+            geminiApiKey: "pre-pkce-secret-gemini"
+        ))
+        let prePkceIdTok = ["mock", "google", "id", "prepkce"].joined(separator: "-")
+        let prePkceAccTok = ["mock", "google", "acc", "prepkce"].joined(separator: "-")
+        try await migManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: fbPrePkceEmail,
+            displayName: "Verified Google",
+            subjectId: "fresh-google-sub-9",
+            emailVerified: true,
+            idToken: prePkceIdTok,
+            accessToken: prePkceAccTok
+        ))
+        check(migManager.currentUser?.geminiApiKey == nil, "Firebase signInWithGoogle must not migrate keys from pre-PKCE nil googleSubjectId local record")
+        check(try migStorage.getAccount(byEmail: fbPrePkceEmail)?.geminiApiKey == "pre-pkce-secret-gemini" && migStorage.getAccount(byEmail: fbPrePkceEmail)?.googleSubjectId == nil, "Pre-PKCE nil-subject local record must not be silently bound or clobbered")
+
+        let fbBoundMigEmail = ["fb-bound-mig", "example.com"].joined(separator: "@")
+        try migStorage.saveAccount(StoredUserAccount(
+            id: "bound-local-google-id",
+            email: fbBoundMigEmail,
+            displayName: "Bound Google Local",
+            authProvider: .google,
+            googleSubjectId: "verified-bound-sub-42",
+            geminiApiKey: "bound-google-migrated-gemini"
+        ))
+        let boundIdTok = ["mock", "google", "id", "bound"].joined(separator: "-")
+        let boundAccTok = ["mock", "google", "acc", "bound"].joined(separator: "-")
+        try await migManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: fbBoundMigEmail,
+            displayName: "Bound Google Local",
+            subjectId: "verified-bound-sub-42",
+            emailVerified: true,
+            idToken: boundIdTok,
+            accessToken: boundAccTok
+        ))
+        check(migManager.currentUser?.geminiApiKey == "bound-google-migrated-gemini", "Firebase signInWithGoogle with matching non-empty googleSubjectId migrates local keys cleanly")
+        check(try migStorage.getAccount(byEmail: fbBoundMigEmail)?.geminiApiKey == nil, "Migrated bound local Google account keys are scrubbed from local storage")
+        print("PASS: verified local email/password migration, non-clobbering UID isolation, and nil/empty Google subject rejection")
     }
 }
