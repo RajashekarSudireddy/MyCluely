@@ -114,6 +114,13 @@ public final class GeminiLiveClient: @unchecked Sendable {
             currentQAId = qaID
         }
 
+        mutating func clearInputTranscriptBuffer() {
+            currentInputTranscriptAccumulator = ""
+            if currentQAId == nil {
+                currentSpokenQuestion = ""
+            }
+        }
+
         mutating func reset() {
             currentInputTranscriptAccumulator = ""
             currentSpokenQuestion = ""
@@ -154,6 +161,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
     private let lock = NSLock()
     private var _shouldSpeakAnswers: Bool = false
     private var _isReadyForInput: Bool = false
+    private var _transcriptClearEpoch: UInt64 = 0
     private var _onPermanentFailure: ((Error) -> Void)?
     public var isReadyForInput: Bool {
         lock.lock()
@@ -203,9 +211,56 @@ public final class GeminiLiveClient: @unchecked Sendable {
         return lifecycle.activeToken != nil
     }
 
-    private init() {
-        self._shouldSpeakAnswers = UserDefaults.standard.object(forKey: "mycluely_speak_answers_aloud") as? Bool
-            ?? UserDefaults.standard.bool(forKey: "audiohud_speak_answers_aloud")
+    internal init() {
+        self._shouldSpeakAnswers = false
+    }
+
+    internal static func makeForTesting() -> GeminiLiveClient {
+        GeminiLiveClient()
+    }
+
+    private func bumpTranscriptClearEpoch() {
+        lock.lock()
+        _transcriptClearEpoch &+= 1
+        lock.unlock()
+    }
+
+    private func currentTranscriptClearEpoch() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _transcriptClearEpoch
+    }
+
+    private func isTranscriptClearEpochCurrent(_ candidate: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _transcriptClearEpoch == candidate
+    }
+
+    public func clearInputTranscriptBuffer() {
+        bumpTranscriptClearEpoch()
+        queue.async { [weak self] in
+            self?.turnState.clearInputTranscriptBuffer()
+        }
+    }
+
+    internal func seedInputTranscriptForTesting(_ text: String, activeQAId: UUID? = nil) {
+        queue.sync {
+            _ = turnState.appendInputTranscription(text)
+            if let activeQAId {
+                turnState.prepareManualTurn(qaID: activeQAId, question: text)
+            }
+        }
+    }
+
+    internal func inputTranscriptSnapshotForTesting() -> (accumulator: String, spokenQuestion: String) {
+        queue.sync {
+            (turnState.currentInputTranscriptAccumulator, turnState.currentSpokenQuestion)
+        }
+    }
+
+    internal func flushQueueForTesting() {
+        queue.sync {}
     }
 
     // MARK: - Lifecycle
@@ -257,6 +312,7 @@ public final class GeminiLiveClient: @unchecked Sendable {
     }
 
     public func stop() {
+        bumpTranscriptClearEpoch()
         let stoppedEpoch = lifecycle.invalidate()
         queue.async { [weak self] in
             self?.cleanupStoppedRun(statusEpoch: stoppedEpoch)
@@ -734,8 +790,10 @@ public final class GeminiLiveClient: @unchecked Sendable {
                let text = inTrans["text"] as? String,
                let cleaned = turnState.appendInputTranscription(text) {
                 let activeID = turnState.currentQAId
+                let clearEpoch = currentTranscriptClearEpoch()
                 Task { @MainActor [owner = self.ownerSessionID, runID = self.runID] in
                     guard let runID, self.lifecycle.isActive(runID),
+                          self.isTranscriptClearEpochCurrent(clearEpoch),
                           AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == owner,
                           AppState.shared.aiProvider == .gemini else { return }
                     AppState.shared.liveTranscript = cleaned
@@ -751,8 +809,10 @@ public final class GeminiLiveClient: @unchecked Sendable {
                let text = interim["text"] as? String,
                let cleaned = turnState.previewInterimInputTranscription(text) {
                 let activeID = turnState.currentQAId
+                let clearEpoch = currentTranscriptClearEpoch()
                 Task { @MainActor [owner = self.ownerSessionID, runID = self.runID] in
                     guard let runID, self.lifecycle.isActive(runID),
+                          self.isTranscriptClearEpochCurrent(clearEpoch),
                           AuthManager.shared.isAuthenticated, AuthManager.shared.sessionID == owner,
                           AppState.shared.aiProvider == .gemini else { return }
                     AppState.shared.liveTranscript = cleaned

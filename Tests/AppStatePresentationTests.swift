@@ -16,10 +16,36 @@ private final class PresentationCredentialStore: CredentialStore, @unchecked Sen
 }
 
 @MainActor
+private final class MockSensitiveClipboard: SensitiveClipboard {
+    private(set) var changeCount: Int = 0
+    private(set) var stringValue: String?
+    private(set) var clearCount: Int = 0
+
+    @discardableResult
+    func writeString(_ text: String) -> Int {
+        stringValue = text
+        changeCount += 1
+        return changeCount
+    }
+
+    func simulateExternalCopy(_ text: String) {
+        stringValue = text
+        changeCount += 1
+    }
+
+    func clear() {
+        stringValue = nil
+        changeCount += 1
+        clearCount += 1
+    }
+}
+
+@MainActor
 private final class PresentationFixture {
     let suiteName = "com.mycluely.presentation-tests." + UUID().uuidString
     let defaults: UserDefaults
     let credentials = PresentationCredentialStore()
+    let clipboard = MockSensitiveClipboard()
     let storage: AuthStorage
     let manager: AuthManager
     let state: AppState
@@ -34,7 +60,7 @@ private final class PresentationFixture {
                 displayName: "Presentation Fixture", subjectId: "presentation-fixture-subject"
             ))
         }
-        state = AppState(authManager: manager, defaults: defaults)
+        state = AppState(authManager: manager, defaults: defaults, clipboard: clipboard)
         manager.onAuthStateChanged = { [weak state] _ in
             state?.synchronizeAuthentication()
         }
@@ -72,12 +98,15 @@ struct AppStatePresentationTestsRunner {
             try testSignOutAndSignInSynchronization()
             try testAccountDeletionSynchronization()
             try testMultiAccountPreferenceIsolation()
+            try testSameEmailDistinctUIDAndProviderPreferenceIsolation()
+            try testClipboardChangeCountClearingAndExternalPreservation()
+            try testLiveTranscriptShadowBufferClearing()
             testPermissionRoutingAndMarkdownFormatting()
             testMarkdownLinkStripping()
             testMarkdownBlockParsingPerformanceAndCap()
             testSanitizedMarkdownExport()
             try testExportSessionFencing()
-            print("PASS: presentation key requirements, isolated secure edits/preferences, configuration hooks, history/sign-out, account deletion, permission routing, markdown security/performance, export sanitization/fencing")
+            print("PASS: presentation key requirements, isolated secure edits/preferences, UID/provider scoping, clipboard clearing, shadow transcript reset, configuration hooks, history/sign-out, account deletion, permission routing, markdown security/performance, export sanitization/fencing")
         } catch {
             check(false, "Set up the offline presentation fixture")
         }
@@ -201,8 +230,13 @@ struct AppStatePresentationTestsRunner {
 
         let legacyFixture = try PresentationFixture()
         defer { legacyFixture.removePreferences() }
-        legacyFixture.defaults.set("gemini-3.8-live", forKey: "mycluely_gemini_live_model")
-        let upgraded = AppState(authManager: legacyFixture.manager, defaults: legacyFixture.defaults)
+        let legacyUser = legacyFixture.manager.currentUser!
+        let legacyScope = AppState.preferenceScope(for: legacyUser)
+        legacyFixture.defaults.set(
+            "gemini-3.8-live",
+            forKey: AppState.scopedPreferenceKey("mycluely_gemini_live_model", scope: legacyScope)
+        )
+        let upgraded = AppState(authManager: legacyFixture.manager, defaults: legacyFixture.defaults, clipboard: legacyFixture.clipboard)
         check(upgraded.geminiLiveModel == "gemini-4-live", "Migrate stored gemini-3.8-live preference automatically to gemini-4-live")
         check(AppState.normalizeGeminiLiveModel("gemini-3.8-live-extended-thinking") == "gemini-3.8-live-extended-thinking", "Preserve gemini-3.8-live-extended-thinking preference during normalization")
     }
@@ -511,10 +545,20 @@ struct AppStatePresentationTestsRunner {
             subjectId: "multi-beta-sub"
         )
 
-        // Seed legacy unscoped preferences to verify only the first migrating account claims them.
+        // Seed legacy unscoped preferences to verify no account claims or inherits them (especially HUD stealth).
         fixture.defaults.set(AudioSourceType.systemAudio.rawValue, forKey: "mycluely_audio_source")
+        fixture.defaults.set(false, forKey: "mycluely_hud_exclude_screen_share")
+        fixture.defaults.set(true, forKey: "audiohud_speak_answers_aloud")
         try fixture.manager.authenticateWithGoogle(identity: accountA)
-        check(state.audioSource == .systemAudio, "First existing account inherits pre-scoping legacy preferences")
+        let profileA = fixture.manager.currentUser!
+        check(
+            state.audioSource == .microphone && state.hudExcludeFromScreenShare && !state.speakAnswersAloud,
+            "First signer must start with clean defaults instead of claiming unscoped legacy preferences or disabling HUD stealth"
+        )
+        check(
+            fixture.defaults.string(forKey: "mycluely_legacy_prefs_owner_scope_v1") == nil,
+            "Do not bind legacy unscoped preference ownership to the first signer"
+        )
 
         state.audioSource = .both
         state.aiProvider = .openRouter
@@ -526,7 +570,10 @@ struct AppStatePresentationTestsRunner {
         state.hudExcludeFromScreenShare = false
 
         let storedKeys = fixture.defaults.dictionaryRepresentation().keys
-        check(!storedKeys.contains(where: { $0.contains("multi-alpha") }), "Scoped UserDefaults keys must hash account emails instead of storing raw emails")
+        check(
+            !storedKeys.contains(where: { $0.contains("multi-alpha") || $0.contains(profileA.id) }),
+            "Scoped UserDefaults keys must hash immutable account identifiers instead of storing raw emails or UIDs"
+        )
 
         state.signOut()
         check(
@@ -555,15 +602,177 @@ struct AppStatePresentationTestsRunner {
             "Signing back into Account A restores its exact scoped preferences and HUD settings"
         )
 
+        let scopeA = AppState.preferenceScope(for: profileA)
         try state.deleteAccount()
-        let scopeA = AppState.preferenceScope(forEmail: accountA.email)
         let keysAfterDelete = fixture.defaults.dictionaryRepresentation().keys
         check(!keysAfterDelete.contains(where: { $0.contains(scopeA) }), "Deleting Account A wipes its scoped preferences from UserDefaults")
 
         try fixture.manager.authenticateWithGoogle(identity: accountB)
         check(
-            state.audioSource == .systemAudio && state.hudAnchorPosition == .floatingFree,
-            "Deleting Account A preserves Account B's scoped preferences"
+            state.audioSource == .systemAudio && state.hudAnchorPosition == .floatingFree && state.hudExcludeFromScreenShare,
+            "Deleting Account A preserves Account B's scoped preferences and HUD stealth default"
+        )
+    }
+
+    @MainActor
+    private static func testSameEmailDistinctUIDAndProviderPreferenceIsolation() throws {
+        let sharedEmail = ["shared-identity", "example.com"].joined(separator: "@")
+
+        // Distinct providers with the same account ID or same email must resolve distinct preference scopes.
+        let emailProviderScope = AppState.preferenceScope(accountID: "same-uid-123", authProvider: .emailPassword)
+        let googleProviderScope = AppState.preferenceScope(accountID: "same-uid-123", authProvider: .google)
+        let secondGoogleUIDScope = AppState.preferenceScope(accountID: "different-uid-456", authProvider: .google)
+        check(
+            emailProviderScope != googleProviderScope,
+            "Accounts with different auth providers must never share a preference scope even with the same UID"
+        )
+        check(
+            googleProviderScope != secondGoogleUIDScope,
+            "Accounts with different immutable UIDs must never share a preference scope"
+        )
+
+        // End-to-end check: Account 1 disables HUD screen-share exclusion; Account 2 on the same email with a
+        // different UID/provider must still load hudExcludeFromScreenShare == true.
+        let fixture = try PresentationFixture(authenticated: false)
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+
+        let account1 = StoredUserAccount(
+            id: "uid-email-1",
+            email: sharedEmail,
+            displayName: "Email User",
+            authProvider: .emailPassword
+        )
+        let account2 = StoredUserAccount(
+            id: "uid-google-2",
+            email: sharedEmail,
+            displayName: "Google User",
+            authProvider: .google,
+            googleSubjectId: "google-sub-2"
+        )
+        let scope1 = AppState.preferenceScope(accountID: account1.id, authProvider: account1.authProvider)
+        fixture.defaults.set(false, forKey: AppState.scopedPreferenceKey("mycluely_hud_exclude_screen_share", scope: scope1))
+        fixture.defaults.set(AudioSourceType.both.rawValue, forKey: AppState.scopedPreferenceKey("mycluely_audio_source", scope: scope1))
+
+        try fixture.storage.saveAccount(account2)
+        try fixture.manager.authenticateWithGoogle(identity: GoogleUserIdentity(
+            email: sharedEmail,
+            displayName: "Google User",
+            subjectId: "google-sub-2"
+        ))
+        check(
+            state.hudExcludeFromScreenShare && state.audioSource == .microphone,
+            "Google account sharing an email with a different UID/provider must not inherit disabled HUD screen-share exclusion"
+        )
+    }
+
+    @MainActor
+    private static func testClipboardChangeCountClearingAndExternalPreservation() throws {
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let state = fixture.state
+
+        state.copySensitiveTextToClipboard("Sensitive Q&A Answer 1")
+        check(fixture.clipboard.stringValue == "Sensitive Q&A Answer 1", "Clipboard helper stores copied Q&A text")
+        state.signOut()
+        check(
+            fixture.clipboard.stringValue == nil && fixture.clipboard.clearCount == 1,
+            "Signing out clears clipboard when pasteboard changeCount still belongs to MyCluely"
+        )
+
+        let secondIdentity = GoogleUserIdentity(
+            email: ["clipboard-second", "example.com"].joined(separator: "@"),
+            displayName: "Clipboard Second",
+            subjectId: "clipboard-second-sub"
+        )
+        try fixture.manager.authenticateWithGoogle(identity: secondIdentity)
+        state.copySensitiveTextToClipboard("Sensitive Q&A Answer 2")
+        fixture.clipboard.simulateExternalCopy("External app text")
+        state.signOut()
+        check(
+            fixture.clipboard.stringValue == "External app text" && fixture.clipboard.clearCount == 1,
+            "Signing out preserves clipboard when another app copied content afterward"
+        )
+
+        try fixture.manager.authenticateWithGoogle(identity: secondIdentity)
+        state.copySensitiveTextToClipboard("Sensitive Q&A Answer 3")
+        try state.deleteAccount()
+        check(
+            fixture.clipboard.stringValue == nil && fixture.clipboard.clearCount == 2,
+            "Account deletion clears MyCluely-owned clipboard content"
+        )
+
+        try fixture.manager.authenticateWithGoogle(identity: secondIdentity)
+        state.copySensitiveTextToClipboard("Sensitive Q&A Answer 4")
+        try fixture.manager.authenticateWithGoogle(identity: GoogleUserIdentity(
+            email: ["clipboard-third", "example.com"].joined(separator: "@"),
+            displayName: "Clipboard Third",
+            subjectId: "clipboard-third-sub"
+        ))
+        check(
+            fixture.clipboard.stringValue == nil && fixture.clipboard.clearCount == 3,
+            "Account switch clears previous account's MyCluely-owned clipboard content"
+        )
+    }
+
+    @MainActor
+    private static func testLiveTranscriptShadowBufferClearing() throws {
+        let speech = SpeechTranscriber.makeForTesting()
+        speech.seedShadowBuffersForTesting(
+            completedPrefix: "erased prior sentence",
+            latestSegment: "erased active segment",
+            carryoverPrefix: "erased"
+        )
+        speech.clearTranscriptBuffer()
+        speech.flushQueueForTesting()
+        let speechSnap = speech.shadowBufferSnapshotForTesting()
+        check(
+            speechSnap.completedPrefix.isEmpty && speechSnap.latestSegment.isEmpty && speechSnap.carryoverPrefix.isEmpty,
+            "SpeechTranscriber.clearTranscriptBuffer empties all shadow transcript buffers"
+        )
+
+        let gemini = GeminiLiveClient.makeForTesting()
+        gemini.seedInputTranscriptForTesting("private spoken speech", activeQAId: nil)
+        gemini.clearInputTranscriptBuffer()
+        gemini.flushQueueForTesting()
+        let geminiIdleSnap = gemini.inputTranscriptSnapshotForTesting()
+        check(
+            geminiIdleSnap.accumulator.isEmpty && geminiIdleSnap.spokenQuestion.isEmpty,
+            "GeminiLiveClient.clearInputTranscriptBuffer clears input accumulator and unfinalized spoken question"
+        )
+
+        let activeTurnID = UUID()
+        gemini.seedInputTranscriptForTesting("active streaming question", activeQAId: activeTurnID)
+        gemini.clearInputTranscriptBuffer()
+        gemini.flushQueueForTesting()
+        let geminiActiveSnap = gemini.inputTranscriptSnapshotForTesting()
+        check(
+            geminiActiveSnap.accumulator.isEmpty && geminiActiveSnap.spokenQuestion == "active streaming question",
+            "GeminiLiveClient.clearInputTranscriptBuffer clears input accumulator while preserving active turn question"
+        )
+
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        fixture.state.liveTranscript = "Sensitive call speech"
+        SpeechTranscriber.shared.seedShadowBuffersForTesting(
+            completedPrefix: "shared erased prefix",
+            latestSegment: "shared erased segment",
+            carryoverPrefix: "shared"
+        )
+        GeminiLiveClient.shared.seedInputTranscriptForTesting("shared gemini speech", activeQAId: nil)
+        fixture.state.clearLiveTranscript()
+        SpeechTranscriber.shared.flushQueueForTesting()
+        GeminiLiveClient.shared.flushQueueForTesting()
+        let sharedSpeechSnap = SpeechTranscriber.shared.shadowBufferSnapshotForTesting()
+        let sharedGeminiSnap = GeminiLiveClient.shared.inputTranscriptSnapshotForTesting()
+        check(
+            fixture.state.liveTranscript.isEmpty
+                && sharedSpeechSnap.completedPrefix.isEmpty
+                && sharedSpeechSnap.latestSegment.isEmpty
+                && sharedSpeechSnap.carryoverPrefix.isEmpty
+                && sharedGeminiSnap.accumulator.isEmpty
+                && sharedGeminiSnap.spokenQuestion.isEmpty,
+            "AppState.clearLiveTranscript clears liveTranscript plus SpeechTranscriber and GeminiLiveClient shadow buffers"
         )
     }
 

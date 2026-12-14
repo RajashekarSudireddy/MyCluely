@@ -1,7 +1,41 @@
+import AppKit
 import Foundation
 import SwiftUI
 import Combine
 import CryptoKit
+
+@MainActor
+public protocol SensitiveClipboard: AnyObject {
+    var changeCount: Int { get }
+    @discardableResult
+    func writeString(_ text: String) -> Int
+    func clear()
+}
+
+@MainActor
+public final class SystemSensitiveClipboard: SensitiveClipboard {
+    public static let shared = SystemSensitiveClipboard()
+    private let pasteboard: NSPasteboard
+
+    public init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
+    }
+
+    public var changeCount: Int {
+        pasteboard.changeCount
+    }
+
+    @discardableResult
+    public func writeString(_ text: String) -> Int {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        return pasteboard.changeCount
+    }
+
+    public func clear() {
+        pasteboard.clearContents()
+    }
+}
 
 public enum AudioSourceType: String, CaseIterable, Identifiable, Sendable {
     case systemAudio = "System Audio"
@@ -88,6 +122,8 @@ public final class AppState: ObservableObject {
     // Authentication
     public let authManager: AuthManager
     private let defaults: UserDefaults
+    private let clipboard: any SensitiveClipboard
+    private var lastCopiedPasteboardChangeCount: Int?
     private var isUpdatingGeminiKey = false
     private var isUpdatingOpenAIKey = false
     private var isUpdatingOpenRouterKey = false
@@ -357,23 +393,18 @@ public final class AppState: ObservableObject {
         "mycluely_auto_answer"
     ]
 
-    private static let legacyAudioHUDKeys: [String] = [
-        "audiohud_model_name",
-        "audiohud_auto_answer",
-        "audiohud_audio_source",
-        "audiohud_answering_mode",
-        "audiohud_speak_answers_aloud"
-    ]
-
-    private static let legacyOwnerScopeKey = "mycluely_legacy_prefs_owner_scope_v1"
-
-    public static func preferenceScope(forEmail email: String) -> String {
-        let normalized = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let digest = SHA256.hash(data: Data(normalized.utf8))
+    public static func preferenceScope(accountID: String, authProvider: AuthProvider) -> String {
+        let normalizedID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let material = "\(authProvider.rawValue)|\(normalizedID)"
+        let digest = SHA256.hash(data: Data(material.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func scopedPreferenceKey(_ baseKey: String, scope: String) -> String {
+    public static func preferenceScope(for user: UserProfile) -> String {
+        preferenceScope(accountID: user.id, authProvider: user.authProvider)
+    }
+
+    internal static func scopedPreferenceKey(_ baseKey: String, scope: String) -> String {
         "mycluely_acct_\(scope)_\(baseKey)"
     }
 
@@ -382,52 +413,35 @@ public final class AppState: ObservableObject {
         defaults.set(value, forKey: Self.scopedPreferenceKey(baseKey, scope: scope))
     }
 
-    private static func readPreferences(forEmail email: String?, defaults: UserDefaults) -> ResolvedPreferences {
-        guard let email = email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else {
+    private static func readPreferences(for user: UserProfile?, defaults: UserDefaults) -> ResolvedPreferences {
+        guard let user else { return ResolvedPreferences() }
+        return readPreferences(accountID: user.id, authProvider: user.authProvider, defaults: defaults)
+    }
+
+    private static func readPreferences(
+        accountID: String,
+        authProvider: AuthProvider,
+        defaults: UserDefaults
+    ) -> ResolvedPreferences {
+        let trimmedID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else {
             return ResolvedPreferences()
         }
-        let scope = preferenceScope(forEmail: email)
-        let claimedOwner = defaults.string(forKey: legacyOwnerScopeKey)
-        let hasLegacyKeys = preferenceBaseKeys.contains { defaults.object(forKey: $0) != nil }
-            || legacyAudioHUDKeys.contains { defaults.object(forKey: $0) != nil }
-        let allowLegacyFallback = (claimedOwner == nil && hasLegacyKeys) || claimedOwner == scope
-        if claimedOwner == nil && hasLegacyKeys {
-            defaults.set(scope, forKey: legacyOwnerScopeKey)
+        let scope = preferenceScope(accountID: trimmedID, authProvider: authProvider)
+
+        func stringValue(_ baseKey: String) -> String? {
+            defaults.string(forKey: scopedPreferenceKey(baseKey, scope: scope))
         }
 
-        func stringValue(_ baseKey: String, legacyKey: String? = nil) -> String? {
-            if let scoped = defaults.string(forKey: scopedPreferenceKey(baseKey, scope: scope)) {
-                return scoped
-            }
-            guard allowLegacyFallback else { return nil }
-            if let unscoped = defaults.string(forKey: baseKey) {
-                return unscoped
-            }
-            if let legacyKey {
-                return defaults.string(forKey: legacyKey)
-            }
-            return nil
-        }
-
-        func objectValue(_ baseKey: String, legacyKey: String? = nil) -> Any? {
-            if let scoped = defaults.object(forKey: scopedPreferenceKey(baseKey, scope: scope)) {
-                return scoped
-            }
-            guard allowLegacyFallback else { return nil }
-            if let unscoped = defaults.object(forKey: baseKey) {
-                return unscoped
-            }
-            if let legacyKey {
-                return defaults.object(forKey: legacyKey)
-            }
-            return nil
+        func objectValue(_ baseKey: String) -> Any? {
+            defaults.object(forKey: scopedPreferenceKey(baseKey, scope: scope))
         }
 
         let storedProvider = stringValue("mycluely_ai_provider")
         let storedGeminiLive = stringValue("mycluely_gemini_live_model") ?? "gemini-4-live"
         let effectiveGeminiLive = normalizeGeminiLiveModel(storedGeminiLive)
 
-        let storedModel = stringValue("mycluely_model_name", legacyKey: "audiohud_model_name") ?? "gemini-3.8-flash"
+        let storedModel = stringValue("mycluely_model_name") ?? "gemini-3.8-flash"
         let effectiveModel: String = (storedModel.contains("2.5") || storedModel.contains("3.1") || storedModel.isEmpty)
             ? "gemini-3.8-flash"
             : storedModel
@@ -449,10 +463,10 @@ public final class AppState: ObservableObject {
         let storedOpenRouterModel = stringValue("mycluely_openrouter_model_name")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let effectiveOpenRouterModel = storedOpenRouterModel.isEmpty ? "openrouter/auto" : storedOpenRouterModel
 
-        let storedAuto = objectValue("mycluely_auto_answer", legacyKey: "audiohud_auto_answer") as? Bool ?? true
-        let storedSource = stringValue("mycluely_audio_source", legacyKey: "audiohud_audio_source")
-        let storedMode = stringValue("mycluely_answering_mode", legacyKey: "audiohud_answering_mode")
-        let storedSpeak = objectValue("mycluely_speak_answers_aloud", legacyKey: "audiohud_speak_answers_aloud") as? Bool ?? false
+        let storedAuto = objectValue("mycluely_auto_answer") as? Bool ?? true
+        let storedSource = stringValue("mycluely_audio_source")
+        let storedMode = stringValue("mycluely_answering_mode")
+        let storedSpeak = objectValue("mycluely_speak_answers_aloud") as? Bool ?? false
 
         let storedHUDAnchor = stringValue("mycluely_hud_anchor_position")
         let storedHUDOpacity = objectValue("mycluely_hud_backdrop_opacity") as? Double ?? 0.88
@@ -506,26 +520,21 @@ public final class AppState: ObservableObject {
         speakAnswersAloud = prefs.speakAnswersAloud
     }
 
-    public func clearScopedPreferences(forEmail email: String) {
-        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+    public func clearScopedPreferences(accountID: String, authProvider: AuthProvider) {
+        let trimmed = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let scope = Self.preferenceScope(forEmail: trimmed)
+        let scope = Self.preferenceScope(accountID: trimmed, authProvider: authProvider)
         for baseKey in Self.preferenceBaseKeys {
             defaults.removeObject(forKey: Self.scopedPreferenceKey(baseKey, scope: scope))
         }
-        if defaults.string(forKey: Self.legacyOwnerScopeKey) == scope {
-            for baseKey in Self.preferenceBaseKeys {
-                defaults.removeObject(forKey: baseKey)
-            }
-            for legacyKey in Self.legacyAudioHUDKeys {
-                defaults.removeObject(forKey: legacyKey)
-            }
-            defaults.removeObject(forKey: Self.legacyOwnerScopeKey)
-        }
     }
 
-    public func savedSyncedSettings(forEmail email: String) -> SyncedUserSettings {
-        let prefs = Self.readPreferences(forEmail: email, defaults: defaults)
+    public func clearScopedPreferences(for user: UserProfile) {
+        clearScopedPreferences(accountID: user.id, authProvider: user.authProvider)
+    }
+
+    public func savedSyncedSettings(accountID: String, authProvider: AuthProvider) -> SyncedUserSettings {
+        let prefs = Self.readPreferences(accountID: accountID, authProvider: authProvider, defaults: defaults)
         return SyncedUserSettings(
             audioSource: prefs.audioSource.rawValue,
             aiProvider: prefs.aiProvider.rawValue,
@@ -540,16 +549,21 @@ public final class AppState: ObservableObject {
     }
     
     public convenience init() {
-        self.init(authManager: .shared, defaults: .standard)
+        self.init(authManager: .shared, defaults: .standard, clipboard: SystemSensitiveClipboard.shared)
     }
 
-    public init(authManager: AuthManager, defaults: UserDefaults = .standard) {
+    public init(
+        authManager: AuthManager,
+        defaults: UserDefaults = .standard,
+        clipboard: (any SensitiveClipboard)? = nil
+    ) {
         self.authManager = authManager
         self.defaults = defaults
+        self.clipboard = clipboard ?? SystemSensitiveClipboard.shared
         self.presentationSessionID = authManager.isAuthenticated ? authManager.sessionID : nil
-        let initialEmail = authManager.isAuthenticated ? authManager.currentUser?.email : nil
-        self.activePreferenceScope = initialEmail.map(Self.preferenceScope(forEmail:))
-        let prefs = Self.readPreferences(forEmail: initialEmail, defaults: defaults)
+        let initialUser = authManager.isAuthenticated ? authManager.currentUser : nil
+        self.activePreferenceScope = initialUser.map(Self.preferenceScope(for:))
+        let prefs = Self.readPreferences(for: initialUser, defaults: defaults)
         let storedKey = authManager.currentUser?.geminiApiKey ?? ""
         let storedOpenAIKey = authManager.currentUser?.openaiApiKey ?? ""
         let storedOpenRouterKey = authManager.currentUser?.openRouterApiKey ?? ""
@@ -592,10 +606,10 @@ public final class AppState: ObservableObject {
         guard presentationSessionID != owner else { return false }
         presentationSessionID = owner
         if !isSigningOut { onSessionStopRequested?() }
-        let activeEmail = manager.isAuthenticated ? manager.currentUser?.email : nil
-        activePreferenceScope = activeEmail.map(Self.preferenceScope(forEmail:))
+        let activeUser = manager.isAuthenticated ? manager.currentUser : nil
+        activePreferenceScope = activeUser.map(Self.preferenceScope(for:))
         clearAccountPresentation()
-        applyLoadedPreferences(Self.readPreferences(forEmail: activeEmail, defaults: defaults))
+        applyLoadedPreferences(Self.readPreferences(for: activeUser, defaults: defaults))
         hydrateAccountKeys(from: manager.currentUser)
         return true
     }
@@ -657,9 +671,9 @@ public final class AppState: ObservableObject {
         onSessionStopRequested?()
         isSigningOut = true
         defer { isSigningOut = false }
-        let deletedEmail = authManager.currentUser?.email
+        let deletedUser = authManager.currentUser
         try authManager.deleteCurrentAccount()
-        if let deletedEmail { clearScopedPreferences(forEmail: deletedEmail) }
+        if let deletedUser { clearScopedPreferences(for: deletedUser) }
         presentationSessionID = nil
         activePreferenceScope = nil
         clearAccountPresentation()
@@ -669,12 +683,14 @@ public final class AppState: ObservableObject {
 
     public func deleteAccountAsync() async throws {
         let capturedSessionID = authManager.sessionID
-        let deletedEmail = authManager.currentUser?.email
+        let deletedUser = authManager.currentUser
         onSessionStopRequested?()
         try await authManager.deleteCurrentAccountAsync()
-        if let deletedEmail,
-           (!authManager.isAuthenticated || authManager.currentUser?.email.lowercased() != deletedEmail.lowercased()) {
-            clearScopedPreferences(forEmail: deletedEmail)
+        if let deletedUser,
+           (!authManager.isAuthenticated
+                || authManager.currentUser?.id != deletedUser.id
+                || authManager.currentUser?.authProvider != deletedUser.authProvider) {
+            clearScopedPreferences(for: deletedUser)
         }
         guard !authManager.isAuthenticated || authManager.sessionID == capturedSessionID else { return }
         isSigningOut = true
@@ -764,8 +780,28 @@ public final class AppState: ObservableObject {
         authManager.scheduleCloudSettingsSync(currentSyncedSettings())
     }
 
-    private func clearAccountPresentation() {
+    public func copySensitiveTextToClipboard(_ text: String) {
+        guard !text.isEmpty else { return }
+        lastCopiedPasteboardChangeCount = clipboard.writeString(text)
+    }
+
+    public func clearOwnedClipboardIfUnchanged() {
+        guard let recordedCount = lastCopiedPasteboardChangeCount else { return }
+        lastCopiedPasteboardChangeCount = nil
+        if clipboard.changeCount == recordedCount {
+            clipboard.clear()
+        }
+    }
+
+    public func clearLiveTranscript() {
         liveTranscript = ""
+        SpeechTranscriber.shared.clearTranscriptBuffer()
+        GeminiLiveClient.shared.clearInputTranscriptBuffer()
+    }
+
+    private func clearAccountPresentation() {
+        clearLiveTranscript()
+        clearOwnedClipboardIfUnchanged()
         activeQA = nil
         history.removeAll()
         showSettings = false

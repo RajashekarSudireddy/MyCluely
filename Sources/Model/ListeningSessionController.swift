@@ -140,6 +140,24 @@ public final class ListeningSessionController: ObservableObject {
             // Manual answer requests can run without an audio capture session.
             dependencies.setPaused(true)
             dependencies.stopEngines()
+            if error == nil && lastError != nil {
+                publish(.stopped, error: nil)
+            }
+            return
+        }
+        if !desiredRunning && phase == .stopping {
+            guard error == nil && lastError != nil else { return }
+            generation &+= 1
+            let operationGeneration = generation
+            dependencies.setPaused(true)
+            dependencies.stopEngines()
+            publish(.stopping, error: nil)
+            let previous = lifecycleTask
+            lifecycleTask = Task { [self] in
+                await previous?.value
+                guard generation == operationGeneration, !desiredRunning else { return }
+                publish(.stopped, error: nil)
+            }
             return
         }
         guard desiredRunning || (phase != .stopped && phase != .stopping) else { return }
@@ -260,7 +278,10 @@ public final class ListeningSessionController: ObservableObject {
                 desiredRunning = false
                 ownerSessionID = nil
                 self.configuration = nil
-                publish(.stopped, error: error is CancellationError ? nil : error.localizedDescription)
+                let publishError = (error is CancellationError || dependencies.ownerSessionID() != owner)
+                    ? nil
+                    : error.localizedDescription
+                publish(.stopped, error: publishError)
             }
         }
     }

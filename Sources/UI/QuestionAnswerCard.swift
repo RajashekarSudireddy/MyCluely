@@ -302,8 +302,7 @@ private struct MarkdownCodeBlockView: View {
     }
 
     private func copyCode() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(code, forType: .string)
+        AppState.shared.copySensitiveTextToClipboard(code)
         withAnimation(.easeInOut(duration: 0.16)) { copied = true }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_400_000_000)
@@ -583,8 +582,7 @@ public struct QuestionAnswerCard: View {
     }
 
     private func copyToClipboard() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(item.answer, forType: .string)
+        AppState.shared.copySensitiveTextToClipboard(item.answer)
         withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
             copied = true
         }

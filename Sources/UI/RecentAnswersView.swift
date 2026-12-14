@@ -856,8 +856,7 @@ public struct RecentAnswersView: View {
 
     private func copySingleItem(_ item: QAItem) {
         guard !item.answer.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(item.answer, forType: .string)
+        appState.copySensitiveTextToClipboard(item.answer)
         copiedItemID = item.id
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -874,8 +873,7 @@ public struct RecentAnswersView: View {
             let body = item.answer.isEmpty ? Self.answerPreview(for: item) : item.answer
             return "Q: \(item.question)\n\(body)"
         }.joined(separator: "\n\n---\n\n")
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(combined, forType: .string)
+        appState.copySensitiveTextToClipboard(combined)
         copiedAllFeedback = true
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)

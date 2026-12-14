@@ -57,6 +57,7 @@ private final class SessionFixture {
     private(set) var captureStarts: [AudioSourceType] = []
     private(set) var engineStarts: [ListeningSessionConfiguration] = []
     private(set) var phases: [ListeningSessionController.Phase] = []
+    private(set) var publishedEvents: [(phase: ListeningSessionController.Phase, error: String?)] = []
     private(set) var captureResources = 0
     private(set) var maximumCaptureResources = 0
     private(set) var pendingCaptureStarts = 0
@@ -106,7 +107,10 @@ private final class SessionFixture {
             isPaused = paused
             pauseEvents.append(paused)
         },
-        stateChanged: { [unowned self] phase, _ in phases.append(phase) }
+        stateChanged: { [unowned self] phase, error in
+            phases.append(phase)
+            publishedEvents.append((phase, error))
+        }
     ))
 
     func beginStandaloneAnswer() {
@@ -161,7 +165,8 @@ struct ListeningSessionControllerTestsRunner {
         await testPausePropagationAndInPlaceRestModelUpdate()
         await testManualAnswerAvailability()
         await testStoppingStandaloneAnswer()
-        print("PASS: listening session races, owner isolation, failure cleanup, pause, forwarding, permission gates, permanent shutdown, effective configuration")
+        await testStopClearsStaleErrorsAcrossSignOutAndStoppingRace()
+        print("PASS: listening session races, owner isolation, failure cleanup, stale error clearing, pause, forwarding, permission gates, permanent shutdown, effective configuration")
     }
 
     @MainActor
@@ -672,5 +677,64 @@ struct ListeningSessionControllerTestsRunner {
         check(!fixture.engineActive && fixture.isPaused, "Stop cancels a standalone answer even when capture is stopped")
         check(fixture.controller.phase == .stopped && fixture.controller.generation == generation, "Canceling a standalone answer must preserve stopped capture state")
         check(fixture.captureStarts.isEmpty && fixture.authorizations.isEmpty && fixture.captureResources == 0, "Canceling a standalone answer must not start capture or request device access")
+    }
+
+    @MainActor
+    private static func testStopClearsStaleErrorsAcrossSignOutAndStoppingRace() async {
+        // 1. Account A fails into .stopped with lastError; explicit stop() on sign-out must clear lastError.
+        let stoppedFixture = SessionFixture()
+        stoppedFixture.authorizationError = SessionFixtureError.permissionDenied
+        stoppedFixture.controller.start()
+        await stoppedFixture.controller.waitUntilSettled()
+        check(stoppedFixture.controller.phase == .stopped && stoppedFixture.controller.lastError != nil, "Record Account A startup error while stopped")
+        stoppedFixture.controller.stop()
+        check(stoppedFixture.controller.phase == .stopped && stoppedFixture.controller.lastError == nil, "Explicit stop() while stopped clears stale lastError")
+        check(
+            stoppedFixture.publishedEvents.last?.phase == .stopped && stoppedFixture.publishedEvents.last?.error == nil,
+            "Explicit stop() while stopped publishes a clean (.stopped, nil) state event"
+        )
+
+        // 2. Account A fails mid-session and suspends in .stopping; explicit stop() on sign-out must
+        // clear lastError immediately and suppress the pending failure task from republishing Account A's error.
+        let raceFixture = SessionFixture()
+        raceFixture.controller.start()
+        await raceFixture.controller.waitUntilSettled()
+        let cleanup = SessionSuspension()
+        raceFixture.cleanupGates = [cleanup]
+        raceFixture.controller.captureFailed(SessionFixtureError.captureFailed)
+        await waitUntil({ cleanup.isWaiting }, "Suspend capture cleanup after runtime failure")
+        check(raceFixture.controller.phase == .stopping && raceFixture.controller.lastError != nil, "Capture failure transitions to .stopping with Account A's error")
+
+        let eventCountBeforeSignOutStop = raceFixture.publishedEvents.count
+        raceFixture.controller.stop()
+        check(
+            raceFixture.controller.phase == .stopping && raceFixture.controller.lastError == nil,
+            "Explicit stop() during .stopping clears lastError immediately"
+        )
+        raceFixture.owner = UUID()
+        cleanup.resume()
+        await raceFixture.controller.waitUntilSettled()
+        let eventsAfterStop = Array(raceFixture.publishedEvents.dropFirst(eventCountBeforeSignOutStop))
+        check(
+            raceFixture.controller.phase == .stopped
+                && raceFixture.controller.lastError == nil
+                && eventsAfterStop.allSatisfy { $0.error == nil }
+                && eventsAfterStop.last?.phase == .stopped,
+            "Pending failure cleanup must not republish Account A's stale error after sign-out stop()"
+        )
+
+        // 3. Startup capture failure after owner change must not publish Account A's error to Account B.
+        let ownerSwitchFixture = SessionFixture()
+        let capture = SessionSuspension()
+        ownerSwitchFixture.captureGates = [capture]
+        ownerSwitchFixture.controller.start()
+        await waitUntil({ capture.isWaiting }, "Suspend capture startup before owner switch")
+        ownerSwitchFixture.owner = UUID()
+        capture.resume(throwing: SessionFixtureError.captureFailed)
+        await ownerSwitchFixture.controller.waitUntilSettled()
+        check(
+            ownerSwitchFixture.controller.phase == .stopped && ownerSwitchFixture.controller.lastError == nil,
+            "Startup failure after owner switch must not expose previous account's error"
+        )
     }
 }

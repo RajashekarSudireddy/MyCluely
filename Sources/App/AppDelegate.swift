@@ -394,8 +394,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     @objc private func copyLatestAnswer() {
         guard let answer = AppState.shared.activeQA?.answer, !answer.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(answer, forType: .string)
+        AppState.shared.copySensitiveTextToClipboard(answer)
     }
 
     private func handleManualQuestion(_ prompt: String) {

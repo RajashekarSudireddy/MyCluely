@@ -2194,5 +2194,88 @@ struct AuthManagerTestsRunner {
         ) { _, _ in }
         check(ephemeralOAuthSession.prefersEphemeralWebBrowserSession == true, "Google OAuth ASWebAuthenticationSession must enforce prefersEphemeralWebBrowserSession == true")
         print("PASS: ephemeral Google OAuth ASWebAuthenticationSession enforcement")
+
+        // Regression suite (Fix 9): immutable UID+provider preference isolation across shared emails,
+        // non-claiming of unscoped legacy preferences, and signOutAsync clipboard clearing
+        let f9Suite = suiteName + ".fix9-isolation"
+        let f9Defaults = UserDefaults(suiteName: f9Suite)!
+        defer { f9Defaults.removePersistentDomain(forName: f9Suite) }
+        f9Defaults.set(false, forKey: "mycluely_hud_exclude_screen_share")
+        f9Defaults.set(AudioSourceType.systemAudio.rawValue, forKey: "mycluely_audio_source")
+        let f9Creds = MemoryCredentials()
+        let f9Storage = AuthStorage(defaults: f9Defaults, credentials: f9Creds)
+        let f9Backend = MockFirebaseBackend()
+        let f9Manager = AuthManager(storage: f9Storage, updatesAppState: true, firebaseBackend: f9Backend)
+        final class Fix9MockClipboard: SensitiveClipboard {
+            var changeCount = 0
+            var value: String?
+            var clears = 0
+            @discardableResult func writeString(_ text: String) -> Int {
+                value = text
+                changeCount += 1
+                return changeCount
+            }
+            func clear() {
+                value = nil
+                changeCount += 1
+                clears += 1
+            }
+        }
+        let f9Clipboard = Fix9MockClipboard()
+        let f9State = AppState(authManager: f9Manager, defaults: f9Defaults, clipboard: f9Clipboard)
+        f9Manager.onAuthStateChanged = { [weak f9State] (_: Bool) in
+            f9State?.synchronizeAuthentication()
+        }
+
+        let sharedEmail = ["fix9-shared", "example.com"].joined(separator: "@")
+        let sharedPass = ["Fix9", "Pass", "123!"].joined(separator: "")
+        do {
+            try await f9Manager.signUpWithEmail(email: sharedEmail, password: sharedPass, confirmPassword: sharedPass, displayName: "Email Account")
+            preconditionFailure("Expected emailVerificationRequired on new email sign-up")
+        } catch AuthError.emailVerificationRequired { }
+        f9Backend.verifiedEmails.insert(sharedEmail)
+        try await f9Manager.signInWithEmail(email: sharedEmail, password: sharedPass)
+        let emailProfile = f9Manager.currentUser!
+        check(
+            f9State.hudExcludeFromScreenShare && f9State.audioSource == .microphone,
+            "Firebase email account must ignore unscoped legacy preferences and keep HUD stealth enabled"
+        )
+        f9State.hudExcludeFromScreenShare = false
+        f9State.audioSource = .both
+        f9State.copySensitiveTextToClipboard("Firebase account A answer")
+        await f9State.signOutAsync()
+        check(
+            f9Clipboard.value == nil && f9Clipboard.clears == 1,
+            "Firebase signOutAsync clears MyCluely-owned clipboard content"
+        )
+
+        // Sign in with Google OAuth on the exact same email (distinct provider & UID)
+        let f9IdTok = ["mock", "google", "id", "f9"].joined(separator: "-")
+        let f9AccTok = ["mock", "google", "acc", "f9"].joined(separator: "-")
+        try await f9Manager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: sharedEmail,
+            displayName: "Google Account",
+            subjectId: "f9-google-sub",
+            emailVerified: true,
+            idToken: f9IdTok,
+            accessToken: f9AccTok
+        ))
+        let googleProfile = f9Manager.currentUser!
+        check(
+            AppState.preferenceScope(for: emailProfile) != AppState.preferenceScope(for: googleProfile),
+            "Same-email Firebase emailPassword and Google accounts must have distinct preference scopes"
+        )
+        check(
+            f9State.hudExcludeFromScreenShare && f9State.audioSource == .microphone,
+            "Same-email Google account must not inherit disabled HUD stealth or audioSource from emailPassword account"
+        )
+        f9State.hudAnchorPosition = .topCenter
+        let emailScope = AppState.preferenceScope(for: emailProfile)
+        let googleScope = AppState.preferenceScope(for: googleProfile)
+        try await f9State.deleteAccountAsync()
+        let remainingKeys = f9Defaults.dictionaryRepresentation().keys
+        check(!remainingKeys.contains(where: { $0.contains(googleScope) }), "Deleting Google account removes its UID+provider scoped preferences")
+        check(remainingKeys.contains(where: { $0.contains(emailScope) }), "Deleting Google account preserves distinct same-email emailPassword account preferences")
+        print("PASS: immutable UID+provider preference isolation across shared emails, legacy non-claiming, and signOutAsync clipboard clearing")
     }
 }

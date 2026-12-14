@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 
 @MainActor
@@ -30,7 +31,7 @@ public struct MainWindowView: View {
     @State private var destination: Destination
     @State private var hoveredDestination: Destination?
     @State private var copiedItemID: UUID?
-    @State private var copiedAnswer: String?
+    @State private var copiedAnswerFingerprint: Data?
     @State private var dismissedSessionError: String?
     @State private var manualQuestionDraft: String = ""
 
@@ -82,8 +83,29 @@ public struct MainWindowView: View {
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             if !authenticated {
                 destination = .liveSession
+                copiedItemID = nil
+                copiedAnswerFingerprint = nil
                 dismissedSessionError = nil
                 manualQuestionDraft = ""
+            }
+        }
+        .onChange(of: appState.authManager.sessionID) { _, _ in
+            destination = .liveSession
+            copiedItemID = nil
+            copiedAnswerFingerprint = nil
+            dismissedSessionError = nil
+            manualQuestionDraft = ""
+        }
+        .onChange(of: appState.activeQA?.id) { _, activeID in
+            if activeID == nil || activeID != copiedItemID {
+                copiedItemID = nil
+                copiedAnswerFingerprint = nil
+            }
+        }
+        .onChange(of: appState.history.isEmpty) { _, isEmpty in
+            if isEmpty && appState.activeQA == nil {
+                copiedItemID = nil
+                copiedAnswerFingerprint = nil
             }
         }
         .onChange(of: session.lastError) { _, _ in
@@ -817,7 +839,7 @@ public struct MainWindowView: View {
             }
 
             if !appState.liveTranscript.isEmpty {
-                Button(action: { appState.liveTranscript = "" }) {
+                Button(action: { appState.clearLiveTranscript() }) {
                     Image(systemName: "eraser")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(Theme.onSurfaceVariant)
@@ -1166,16 +1188,19 @@ public struct MainWindowView: View {
         }
     }
 
+    private static func answerFingerprint(for answer: String) -> Data {
+        Data(SHA256.hash(data: Data(answer.utf8)))
+    }
+
     private func responseActionButtons(_ item: QAItem) -> some View {
-        let isCopied = copiedItemID == item.id && copiedAnswer == item.answer
+        let isCopied = copiedItemID == item.id && copiedAnswerFingerprint == Self.answerFingerprint(for: item.answer)
         let supportsSpokenPlayback = appState.answeringMode == .liveStreaming && appState.aiProvider != .openRouter
 
         return HStack(spacing: 5) {
             Button(action: {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(item.answer, forType: .string)
+                appState.copySensitiveTextToClipboard(item.answer)
                 copiedItemID = item.id
-                copiedAnswer = item.answer
+                copiedAnswerFingerprint = Self.answerFingerprint(for: item.answer)
             }) {
                 HStack(spacing: 4) {
                     Image(systemName: isCopied ? "checkmark" : "doc.on.doc")

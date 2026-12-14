@@ -638,8 +638,7 @@ public struct FloatingHUDView: View {
 
     private func copyHistoryItem(_ item: QAItem) {
         let text = item.answer.isEmpty ? item.question : item.answer
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        appState.copySensitiveTextToClipboard(text)
         copiedHistoryItemID = item.id
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_200_000_000)

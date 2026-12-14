@@ -11,6 +11,7 @@ public final class SpeechTranscriber: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.mycluely.speechtranscriber")
     private let lifecycleLock = NSLock()
     private var generation: UInt64 = 0
+    private var transcriptClearEpoch: UInt64 = 0
     private var requestedRunning = false
     private var _onFailure: ((Error) -> Void)?
     private var ownerSessionID: UUID?
@@ -32,7 +33,11 @@ public final class SpeechTranscriber: @unchecked Sendable {
         return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
     }
 
-    private init() {}
+    internal init() {}
+
+    internal static func makeForTesting() -> SpeechTranscriber {
+        SpeechTranscriber()
+    }
 
     public static func selectSpeechRecognizer(
         primaryLocale: Locale = .current,
@@ -116,6 +121,7 @@ public final class SpeechTranscriber: @unchecked Sendable {
     public func stop() {
         withLifecycleLock {
             generation &+= 1
+            transcriptClearEpoch &+= 1
             requestedRunning = false
         }
         queue.async { [weak self] in
@@ -123,6 +129,53 @@ public final class SpeechTranscriber: @unchecked Sendable {
             self.isRunning = false
             self.stopRecognitionSession()
         }
+    }
+
+    public func clearTranscriptBuffer() {
+        withLifecycleLock {
+            transcriptClearEpoch &+= 1
+        }
+        queue.async { [weak self] in
+            self?.clearTranscriptBufferOnQueue()
+        }
+    }
+
+    private func clearTranscriptBufferOnQueue() {
+        completedTranscriptPrefix = ""
+        latestSegmentTranscript = ""
+        carryoverShortPrefix = ""
+        questionDetector?.reset()
+
+        guard isRunning,
+              let operationGeneration = currentGeneration(),
+              let sessionID = ownerSessionID else {
+            return
+        }
+
+        // Start a fresh recognition task without archiving erased speech so subsequent words cannot resurrect it.
+        startRecognitionSession(generation: operationGeneration, owner: sessionID, isRollover: false)
+    }
+
+    internal func seedShadowBuffersForTesting(
+        completedPrefix: String,
+        latestSegment: String,
+        carryoverPrefix: String
+    ) {
+        queue.sync {
+            completedTranscriptPrefix = completedPrefix
+            latestSegmentTranscript = latestSegment
+            carryoverShortPrefix = carryoverPrefix
+        }
+    }
+
+    internal func shadowBufferSnapshotForTesting() -> (completedPrefix: String, latestSegment: String, carryoverPrefix: String) {
+        queue.sync {
+            (completedTranscriptPrefix, latestSegmentTranscript, carryoverShortPrefix)
+        }
+    }
+
+    internal func flushQueueForTesting() {
+        queue.sync {}
     }
 
     public func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
@@ -202,8 +255,11 @@ public final class SpeechTranscriber: @unchecked Sendable {
                         current: transcription,
                         maxCharacters: 800
                     )
+                    let clearEpoch = self.currentTranscriptClearEpoch()
                     Task { @MainActor [weak self] in
-                        guard let self, self.isCurrent(operationGeneration), AuthManager.shared.isAuthenticated,
+                        guard let self, self.isCurrent(operationGeneration),
+                              self.isTranscriptClearEpochCurrent(clearEpoch),
+                              AuthManager.shared.isAuthenticated,
                               AuthManager.shared.sessionID == sessionID else { return }
                         AppState.shared.liveTranscript = combined
                     }
@@ -367,6 +423,14 @@ public final class SpeechTranscriber: @unchecked Sendable {
 
     private func isCurrent(_ candidate: UInt64) -> Bool {
         withLifecycleLock { requestedRunning && generation == candidate }
+    }
+
+    private func currentTranscriptClearEpoch() -> UInt64 {
+        withLifecycleLock { transcriptClearEpoch }
+    }
+
+    private func isTranscriptClearEpochCurrent(_ candidate: UInt64) -> Bool {
+        withLifecycleLock { transcriptClearEpoch == candidate }
     }
 
     private func withLifecycleLock<T>(_ operation: () -> T) -> T {

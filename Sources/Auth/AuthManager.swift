@@ -615,8 +615,11 @@ public final class AuthManager: ObservableObject {
         let syncedSettings: SyncedUserSettings
         if let remoteSettings = existingDoc?.settings {
             syncedSettings = remoteSettings
-        } else if localAccountOverride != nil, updatesAppState {
-            syncedSettings = targetAppState.savedSyncedSettings(forEmail: session.email)
+        } else if let migratedLocal = localAccountOverride, updatesAppState {
+            syncedSettings = targetAppState.savedSyncedSettings(
+                accountID: migratedLocal.id,
+                authProvider: migratedLocal.authProvider
+            )
         } else {
             syncedSettings = .defaults
         }
@@ -1166,11 +1169,12 @@ public final class AuthManager: ObservableObject {
     }
 
     public func deleteCurrentAccount() throws {
-        guard isAuthenticated, let email = currentUser?.email else {
+        guard isAuthenticated, let deletedUser = currentUser else {
             let error = AuthError.unauthenticated
             self.errorMessage = error.localizedDescription
             throw error
         }
+        let email = deletedUser.email
         authAttemptID &+= 1
         launchRefreshTask?.cancel()
         launchRefreshTask = nil
@@ -1178,10 +1182,10 @@ public final class AuthManager: ObservableObject {
             targetAppState.onSessionStopRequested?()
         }
         do {
-            if firebaseBackend != nil, let uid = currentUser?.id {
-                try storage.deleteFirebaseAccount(uid: uid)
+            if firebaseBackend != nil {
+                try storage.deleteFirebaseAccount(uid: deletedUser.id)
             }
-            if firebaseBackend == nil || (try? storage.getAccount(byEmail: email))?.id == currentUser?.id {
+            if firebaseBackend == nil || (try? storage.getAccount(byEmail: email))?.id == deletedUser.id {
                 try storage.deleteAccount(email: email)
             }
         } catch {
@@ -1192,7 +1196,7 @@ public final class AuthManager: ObservableObject {
             try? storage.purgeLegacyKeys()
         }
         if updatesAppState {
-            targetAppState.clearScopedPreferences(forEmail: email)
+            targetAppState.clearScopedPreferences(for: deletedUser)
         }
         signOut()
     }
@@ -1201,13 +1205,14 @@ public final class AuthManager: ObservableObject {
         guard !isDeletingAccount else {
             throw AuthError.backendError("Account deletion is already in progress.")
         }
-        guard isAuthenticated, let email = currentUser?.email else {
+        guard isAuthenticated, let deletedUser = currentUser else {
             let error = AuthError.unauthenticated
             self.errorMessage = error.localizedDescription
             throw error
         }
+        let email = deletedUser.email
         let capturedSessionID = self.sessionID
-        let targetUID = currentUser?.id
+        let targetUID: String? = deletedUser.id
         isDeletingAccount = true
         deletingSessionID = capturedSessionID
         defer {
@@ -1285,8 +1290,8 @@ public final class AuthManager: ObservableObject {
                 try storage.deleteAccount(email: email)
             }
         } catch {
-            if updatesAppState && cloudAccountDeleted && (stillSameSession || currentUser?.email.lowercased() != email.lowercased()) {
-                targetAppState.clearScopedPreferences(forEmail: email)
+            if updatesAppState && cloudAccountDeleted && (stillSameSession || currentUser?.id != deletedUser.id || currentUser?.authProvider != deletedUser.authProvider) {
+                targetAppState.clearScopedPreferences(for: deletedUser)
             }
             if cloudAccountDeleted && self.sessionID == capturedSessionID && self.isAuthenticated {
                 signOut()
@@ -1299,8 +1304,8 @@ public final class AuthManager: ObservableObject {
         if (try? storage.loadAccounts().isEmpty) == true && (try? storage.loadFirebaseAccounts().isEmpty) == true {
             try? storage.purgeLegacyKeys()
         }
-        if updatesAppState && (stillSameSession || currentUser?.email.lowercased() != email.lowercased()) {
-            targetAppState.clearScopedPreferences(forEmail: email)
+        if updatesAppState && (stillSameSession || currentUser?.id != deletedUser.id || currentUser?.authProvider != deletedUser.authProvider) {
+            targetAppState.clearScopedPreferences(for: deletedUser)
         }
         if self.sessionID == capturedSessionID && self.isAuthenticated {
             signOut()
