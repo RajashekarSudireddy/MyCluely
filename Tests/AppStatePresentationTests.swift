@@ -73,7 +73,11 @@ struct AppStatePresentationTestsRunner {
             try testAccountDeletionSynchronization()
             try testMultiAccountPreferenceIsolation()
             testPermissionRoutingAndMarkdownFormatting()
-            print("PASS: presentation key requirements, isolated secure edits/preferences, configuration hooks, history/sign-out, account deletion, permission routing, markdown formatting")
+            testMarkdownLinkStripping()
+            testMarkdownBlockParsingPerformanceAndCap()
+            testSanitizedMarkdownExport()
+            try testExportSessionFencing()
+            print("PASS: presentation key requirements, isolated secure edits/preferences, configuration hooks, history/sign-out, account deletion, permission routing, markdown security/performance, export sanitization/fencing")
         } catch {
             check(false, "Set up the offline presentation fixture")
         }
@@ -595,5 +599,237 @@ struct AppStatePresentationTestsRunner {
         check(!plainText.contains("**") && !plainText.contains("`"), "Strip raw Markdown delimiters when rendering inline formatting")
         check(plainText.contains("• First point") && plainText.contains("• Second item"), "Normalize unordered Markdown list prefixes into bullets")
         check(plainText.contains("Direct answer: use await."), "Preserve bold text at the start of a line without treating it as a bullet")
+    }
+
+    @MainActor
+    private static func testMarkdownLinkStripping() {
+        let hostileMarkdown = """
+        [Open file](file:///etc/passwd)
+        [Mount share](smb://host.invalid/share)
+        [Run shortcut](shortcuts://run-shortcut?name=exfil)
+        [Run script](javascript:alert(1))
+        [Read docs](https://example.invalid/docs)
+        <https://example.invalid/autolink>
+        <file:///System/Applications/Calculator.app>
+        ![Tracker](https://example.invalid/pixel.png)
+        [`code-link`](file:///bin/sh)
+        """
+        guard let rendered = MarkdownAnswerView.buildAttributedString(from: hostileMarkdown, fontSize: 13) else {
+            check(false, "Build AttributedString from Markdown containing links")
+            return
+        }
+        let hasLinkRun = rendered.runs.contains { $0.link != nil }
+        let hasImageURLRun = rendered.runs.contains { $0.imageURL != nil }
+        check(!hasLinkRun, "Strip all .link attributes from MarkdownAnswerView runs across all URL schemes and autolinks")
+        check(!hasImageURLRun, "Strip all .imageURL attributes from MarkdownAnswerView runs")
+
+        let visibleText = String(rendered.characters)
+        check(visibleText.contains("Open file"), "Preserve visible label text for stripped file:// links")
+        check(visibleText.contains("Mount share"), "Preserve visible label text for stripped smb:// links")
+        check(visibleText.contains("Run shortcut"), "Preserve visible label text for stripped shortcuts:// links")
+        check(visibleText.contains("Run script"), "Preserve visible label text for stripped javascript: links")
+        check(visibleText.contains("Read docs"), "Preserve visible label text for stripped https:// links")
+        check(visibleText.contains("https://example.invalid/autolink"), "Preserve visible text for stripped autolinks")
+        check(visibleText.contains("code-link"), "Preserve visible text for inline code inside stripped links")
+    }
+
+    @MainActor
+    private static func testMarkdownBlockParsingPerformanceAndCap() {
+        let blankLinePayload = "```swift\nlet x = 1\n```\n" + String(repeating: " \n", count: 25_000) + "tail"
+        let startTime = Date()
+        let parsedBlocks = MarkdownAnswerView.parseBlocks(from: blankLinePayload)
+        let elapsed = Date().timeIntervalSince(startTime)
+        check(elapsed < 1.0, "Trim 25,000 blank lines after a code fence in linear time (< 1s, took \(elapsed)s)")
+        check(parsedBlocks.count == 2, "Produce code and prose blocks after trimming 25,000 blank lines")
+        check(
+            parsedBlocks.first == .code(id: 0, language: "swift", code: "let x = 1"),
+            "Preserve code block before blank lines"
+        )
+        check(
+            parsedBlocks.last == .prose(id: 1, text: "tail"),
+            "Trim leading blank lines in prose block cleanly"
+        )
+
+        let oversizedProse = String(repeating: "a", count: MarkdownAnswerView.maxRenderedCharacterCount + 20_000)
+        let cappedBlocks = MarkdownAnswerView.parseBlocks(from: oversizedProse)
+        let totalChars = cappedBlocks.reduce(0) { partial, block in
+            switch block {
+            case .prose(_, let text):
+                return partial + text.count
+            case .code(_, _, let code):
+                return partial + code.count
+            }
+        }
+        check(
+            totalChars <= MarkdownAnswerView.maxRenderedCharacterCount + MarkdownAnswerView.truncationNotice.count,
+            "Enforce rendered character cap in MarkdownAnswerView.parseBlocks"
+        )
+        check(
+            cappedBlocks.last == .prose(id: cappedBlocks.count - 1, text: MarkdownAnswerView.truncationNotice),
+            "Append clean truncation notice when answer exceeds rendered character cap"
+        )
+
+        let oversizedCode = "```python\n" + String(repeating: "x", count: MarkdownAnswerView.maxRenderedCharacterCount + 5_000)
+        let cappedCodeBlocks = MarkdownAnswerView.parseBlocks(from: oversizedCode)
+        check(
+            cappedCodeBlocks.count == 2
+                && cappedCodeBlocks.last == .prose(id: 1, text: MarkdownAnswerView.truncationNotice),
+            "Emit truncation notice as prose outside an unclosed oversized code fence"
+        )
+    }
+
+    @MainActor
+    private static func testSanitizedMarkdownExport() {
+        let rawQuestion = "Line 1\r\nLine 2\n## Fake # Heading <script>alert(1)</script> & [click](file:///etc/passwd) `code`"
+        let sanitizedQuestion = RecentAnswersView.sanitizeExportedQuestion(rawQuestion)
+        check(!sanitizedQuestion.contains("\n") && !sanitizedQuestion.contains("\r"), "Collapse newlines and CRs in exported questions")
+        check(!sanitizedQuestion.contains("<") && !sanitizedQuestion.contains(">"), "Escape HTML angle brackets in exported questions")
+        check(sanitizedQuestion.contains("&amp;") && sanitizedQuestion.contains("&lt;script&gt;"), "Escape HTML entities in exported questions")
+        check(
+            sanitizedQuestion.contains("\\#\\# Fake \\# Heading")
+                && sanitizedQuestion.contains("\\[click\\]\\(file:///etc/passwd\\)")
+                && sanitizedQuestion.contains("\\`code\\`"),
+            "Escape Markdown heading, link, and code metacharacters in exported questions"
+        )
+
+        let hostileAnswer = """
+        Intro <script>alert(1)</script> and <img src="https://evil.invalid/px">
+        Tracker ![](https://evil.invalid/track.png) Diagram ![Arch](https://evil.invalid/arch.png) Ref ![RefAlt][1] Recon ![!](https://evil.invalid/a)[Alt](https://evil.invalid/b)
+        Links: [File](file:///etc/passwd) [SMB](smb://host.invalid/s) [JS](javascript:alert(1)) [AngleJS](<javascript:alert(1)>) [Shortcut](shortcuts://run) [HTTP](http://insecure.invalid) [Docs](https://docs.swift.org/swift-book)
+        [Multiline
+        ](javascript:alert(1))
+        [SplitTarget](
+        file:///etc/passwd
+        )
+        [1]: file:///etc/passwd
+        ```html
+        <div class="ok">![](https://example.invalid/code.png)</div>
+        ```
+        ```swift
+        let ok = a < b && b > c
+        """
+        let item1 = QAItem(
+            question: "How to parse?\n## Injected <img src=x>",
+            answer: hostileAnswer,
+            status: .completed,
+            providerLabel: "Gemini 4 Live",
+            sourceLabel: "Microphone"
+        )
+        let item2 = QAItem(
+            question: "Second clean question",
+            answer: "Follow-up\n~~~python\nprint('<hi>')",
+            status: .completed,
+            providerLabel: "OpenRouter",
+            sourceLabel: "Quick Ask"
+        )
+
+        let exported = RecentAnswersView.buildSanitizedMarkdownExport(items: [item1, item2])
+        let exportedLines = exported.components(separatedBy: "\n")
+        let linksLine = exportedLines.first(where: { $0.hasPrefix("Links:") }) ?? ""
+        check(
+            exported.contains("## 1. How to parse? \\#\\# Injected &lt;img src=x&gt;"),
+            "Sanitize headings and HTML in exported question sections"
+        )
+        check(
+            exported.contains("Intro &lt;script&gt;alert(1)&lt;/script&gt; and &lt;img src=\"https://evil.invalid/px\"&gt;")
+                && !exported.contains("<script>"),
+            "Escape raw HTML tags outside fenced code blocks"
+        )
+        check(
+            !exported.contains("![](https://evil.invalid/track.png)")
+                && !exported.contains("![Arch]")
+                && !exported.contains("evil.invalid/track.png")
+                && !exported.contains("evil.invalid/arch.png")
+                && !exported.contains("evil.invalid/a")
+                && !exported.contains("evil.invalid/b")
+                && exported.contains("Diagram Arch")
+                && exported.contains("Ref RefAlt"),
+            "Neutralize remote, reference, and reconstructed Markdown images outside fenced code blocks"
+        )
+        check(
+            linksLine == "Links: File SMB JS AngleJS Shortcut HTTP [Docs](https://docs.swift.org/swift-book)",
+            "Neutralize non-https inline links to plain labels while preserving safe https links (got: \(linksLine))"
+        )
+        check(
+            exported.contains("\\[Multiline\n](javascript:alert(1))")
+                && exported.contains("\\[SplitTarget](\nfile:///etc/passwd\n)")
+                && !exported.contains("[1]: file://")
+                && exported.contains("\\[1\\]:"),
+            "Escape multiline link smuggling attempts and neutralize non-https reference link definitions"
+        )
+        check(
+            exported.contains("```html\n<div class=\"ok\">![](https://example.invalid/code.png)</div>\n```"),
+            "Preserve raw HTML and literal Markdown syntax inside fenced code blocks"
+        )
+        check(
+            exported.contains("```swift\nlet ok = a < b && b > c\n```\n\n---\n\n## 2. Second clean question"),
+            "Close dangling backtick code fences so subsequent exported items cannot be swallowed"
+        )
+        check(
+            exported.contains("~~~python\nprint('<hi>')\n~~~"),
+            "Preserve and close dangling tilde code fences"
+        )
+    }
+
+    @MainActor
+    private static func testExportSessionFencing() throws {
+        let sessionA = UUID()
+        let sessionB = UUID()
+        check(
+            RecentAnswersView.canCommitExport(isAuthenticated: true, currentSessionID: sessionA, capturedSessionID: sessionA),
+            "Allow Markdown export when authenticated session is unchanged"
+        )
+        check(
+            !RecentAnswersView.canCommitExport(isAuthenticated: false, currentSessionID: sessionA, capturedSessionID: sessionA),
+            "Deny Markdown export when signed out during NSSavePanel"
+        )
+        check(
+            !RecentAnswersView.canCommitExport(isAuthenticated: true, currentSessionID: sessionB, capturedSessionID: sessionA),
+            "Deny Markdown export when sessionID rotated during NSSavePanel"
+        )
+        check(
+            !RecentAnswersView.canCommitExport(
+                isAuthenticated: true,
+                currentSessionID: sessionA,
+                capturedSessionID: sessionA,
+                isDeletingAccount: true
+            ),
+            "Deny Markdown export while account deletion is in progress"
+        )
+
+        let fixture = try PresentationFixture()
+        defer { fixture.removePreferences() }
+        let captured = fixture.manager.sessionID
+        check(
+            RecentAnswersView.canCommitExport(
+                isAuthenticated: fixture.state.isAuthenticated,
+                currentSessionID: fixture.manager.sessionID,
+                capturedSessionID: captured
+            ),
+            "Permit export while captured fixture session remains active"
+        )
+        fixture.state.signOut()
+        check(
+            !RecentAnswersView.canCommitExport(
+                isAuthenticated: fixture.state.isAuthenticated,
+                currentSessionID: fixture.manager.sessionID,
+                capturedSessionID: captured
+            ),
+            "Reject export after sign-out completes during modal save panel"
+        )
+        try fixture.manager.authenticateWithGoogle(identity: GoogleUserIdentity(
+            email: ["export-fence-second", "example.com"].joined(separator: "@"),
+            displayName: "Second Account",
+            subjectId: "export-fence-second-subject"
+        ))
+        check(
+            fixture.state.isAuthenticated
+                && !RecentAnswersView.canCommitExport(
+                    isAuthenticated: fixture.state.isAuthenticated,
+                    currentSessionID: fixture.manager.sessionID,
+                    capturedSessionID: captured
+                ),
+            "Reject export after a second account signs in with a rotated sessionID"
+        )
     }
 }

@@ -24,6 +24,8 @@ public struct RecentAnswersView: View {
     @State private var copiedItemID: UUID?
     @State private var copiedAllFeedback: Bool = false
     @State private var exportedMarkdownFeedback: String? = nil
+    @State private var exportedMarkdownIsError: Bool = false
+    @State private var exportErrorMessage: String? = nil
 
     public init(
         appState: AppState,
@@ -86,6 +88,36 @@ public struct RecentAnswersView: View {
                 searchAndActionsBar
                 filterAndRetentionBar
 
+                if let exportErrorMessage {
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(Theme.errorCoral)
+                        Text(exportErrorMessage)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Theme.errorCoral)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(action: { self.exportErrorMessage = nil }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(Theme.errorCoral)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss export error")
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .stitchCard(
+                        background: Theme.errorCoral.opacity(0.09),
+                        cornerRadius: 10,
+                        borderColor: Theme.errorCoral.opacity(0.28)
+                    )
+                }
+
                 if allSessionItems.isEmpty {
                     emptyHistoryState
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -113,6 +145,14 @@ public struct RecentAnswersView: View {
         .onChange(of: filteredItems.map(\.id)) { _, ids in
             if let selectedID, ids.contains(selectedID) { return }
             selectedID = ids.first
+        }
+        .onChange(of: appState.authManager.sessionID) { _, _ in
+            searchText = ""
+            copiedItemID = nil
+            copiedAllFeedback = false
+            exportedMarkdownFeedback = nil
+            exportedMarkdownIsError = false
+            exportErrorMessage = nil
         }
         .onKeyPress(.upArrow) {
             moveSelection(offset: -1)
@@ -203,16 +243,20 @@ public struct RecentAnswersView: View {
 
             Button(action: exportMarkdown) {
                 HStack(spacing: 5) {
-                    Image(systemName: exportedMarkdownFeedback != nil ? "checkmark" : "arrow.down.doc")
+                    Image(systemName: exportButtonIconName)
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(exportedMarkdownFeedback != nil ? Theme.tertiaryGreen : Theme.primaryLight)
+                        .foregroundColor(exportButtonIconColor)
                     Text(exportedMarkdownFeedback ?? "Export .md")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(Theme.onSurface)
+                        .foregroundColor(exportedMarkdownIsError ? Theme.errorCoral : Theme.onSurface)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .stitchCard(background: Theme.surfaceContainer, cornerRadius: 8, borderColor: Theme.borderSubtle)
+                .stitchCard(
+                    background: Theme.surfaceContainer,
+                    cornerRadius: 8,
+                    borderColor: exportedMarkdownIsError ? Theme.errorCoral.opacity(0.45) : Theme.borderSubtle
+                )
             }
             .buttonStyle(.plain)
             .disabled(filteredItems.isEmpty)
@@ -419,7 +463,7 @@ public struct RecentAnswersView: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
 
-            Text(answerPreview(for: item))
+            Text(Self.answerPreview(for: item))
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.onSurfaceVariant)
                 .lineLimit(2)
@@ -779,7 +823,21 @@ public struct RecentAnswersView: View {
         }
     }
 
-    private func answerPreview(for item: QAItem) -> String {
+    private var exportButtonIconName: String {
+        if exportedMarkdownIsError {
+            return "exclamationmark.triangle.fill"
+        }
+        return exportedMarkdownFeedback != nil ? "checkmark" : "arrow.down.doc"
+    }
+
+    private var exportButtonIconColor: Color {
+        if exportedMarkdownIsError {
+            return Theme.errorCoral
+        }
+        return exportedMarkdownFeedback != nil ? Theme.tertiaryGreen : Theme.primaryLight
+    }
+
+    private static func answerPreview(for item: QAItem) -> String {
         let trimmed = item.answer.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             return trimmed.replacingOccurrences(of: "\n", with: " ")
@@ -813,7 +871,7 @@ public struct RecentAnswersView: View {
         let items = filteredItems
         guard !items.isEmpty else { return }
         let combined = items.map { item in
-            let body = item.answer.isEmpty ? answerPreview(for: item) : item.answer
+            let body = item.answer.isEmpty ? Self.answerPreview(for: item) : item.answer
             return "Q: \(item.question)\n\(body)"
         }.joined(separator: "\n\n---\n\n")
         NSPasteboard.general.clearContents()
@@ -825,21 +883,449 @@ public struct RecentAnswersView: View {
         }
     }
 
-    private func exportMarkdown() {
-        let items = filteredItems
-        guard !items.isEmpty else { return }
+    // MARK: - Markdown Export Sanitization & Fencing
+
+    public static func canCommitExport(
+        isAuthenticated: Bool,
+        currentSessionID: UUID,
+        capturedSessionID: UUID,
+        isDeletingAccount: Bool = false
+    ) -> Bool {
+        isAuthenticated && !isDeletingAccount && currentSessionID == capturedSessionID
+    }
+
+    public static func buildSanitizedMarkdownExport(items: [QAItem]) -> String {
         let header = "# MyCluely Session Q&A Export\n\nRetained items: \(items.count)\n"
         let sections = items.enumerated().map { index, item in
             let metaParts = [
                 item.timestamp.formatted(date: .abbreviated, time: .shortened),
-                item.providerLabel,
-                item.sourceLabel
+                item.providerLabel.map(sanitizeExportedQuestion),
+                item.sourceLabel.map(sanitizeExportedQuestion)
             ].compactMap { $0 }.filter { !$0.isEmpty }
             let metaLine = metaParts.joined(separator: " · ")
-            let body = item.answer.isEmpty ? "_\(answerPreview(for: item))_" : item.answer
-            return "## \(index + 1). \(item.question)\n\n*\(metaLine)*\n\n\(body)"
+                .replacingOccurrences(of: "*", with: "\\*")
+                .replacingOccurrences(of: "_", with: "\\_")
+            let sanitizedQuestion = sanitizeExportedQuestion(item.question)
+            let body: String
+            if item.answer.isEmpty {
+                let preview = sanitizeExportedQuestion(answerPreview(for: item))
+                    .replacingOccurrences(of: "_", with: "\\_")
+                body = "_\(preview)_"
+            } else {
+                body = sanitizeExportedAnswer(item.answer)
+            }
+            return "## \(index + 1). \(sanitizedQuestion)\n\n*\(metaLine)*\n\n\(body)"
         }.joined(separator: "\n\n---\n\n")
-        let markdown = "\(header)\n\(sections)\n"
+        return "\(header)\n\(sections)\n"
+    }
+
+    public static func sanitizeExportedQuestion(_ question: String) -> String {
+        var collapsed = ""
+        collapsed.reserveCapacity(question.count)
+        var pendingSpace = false
+        for scalar in question.unicodeScalars {
+            if scalar == "\r" || scalar == "\n" || scalar == "\u{2028}" || scalar == "\u{2029}" {
+                pendingSpace = true
+            } else {
+                if pendingSpace {
+                    if !collapsed.isEmpty && !collapsed.hasSuffix(" ") {
+                        collapsed.append(" ")
+                    }
+                    pendingSpace = false
+                }
+                collapsed.unicodeScalars.append(scalar)
+            }
+        }
+        let trimmed = collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var escaped = ""
+        escaped.reserveCapacity(trimmed.count)
+        for ch in trimmed {
+            switch ch {
+            case "\\":
+                escaped.append("\\\\")
+            case "&":
+                escaped.append("&amp;")
+            case "<":
+                escaped.append("&lt;")
+            case ">":
+                escaped.append("&gt;")
+            case "[":
+                escaped.append("\\[")
+            case "]":
+                escaped.append("\\]")
+            case "(":
+                escaped.append("\\(")
+            case ")":
+                escaped.append("\\)")
+            case "`":
+                escaped.append("\\`")
+            case "#":
+                escaped.append("\\#")
+            default:
+                escaped.append(ch)
+            }
+        }
+        return escaped
+    }
+
+    private struct CodeFence {
+        let character: Character
+        let length: Int
+    }
+
+    public static func sanitizeExportedAnswer(_ answer: String) -> String {
+        let normalized = answer
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        var sanitizedLines: [String] = []
+        sanitizedLines.reserveCapacity(lines.count + 1)
+        var openFence: CodeFence? = nil
+
+        for line in lines {
+            if let currentFence = openFence {
+                if isClosingFence(line, matching: currentFence) {
+                    openFence = nil
+                }
+                sanitizedLines.append(line)
+                continue
+            }
+
+            if let opened = parseOpeningFence(line) {
+                openFence = opened.fence
+                let safeInfo = opened.info
+                    .replacingOccurrences(of: "<", with: "")
+                    .replacingOccurrences(of: ">", with: "")
+                    .replacingOccurrences(of: "\"", with: "")
+                    .replacingOccurrences(of: "'", with: "")
+                let leadingSpaces = line.prefix(while: { $0 == " " })
+                let fenceMarker = String(repeating: opened.fence.character, count: opened.fence.length)
+                sanitizedLines.append("\(leadingSpaces)\(fenceMarker)\(safeInfo)")
+                continue
+            }
+
+            sanitizedLines.append(sanitizeExportedProseLine(line))
+        }
+
+        if let openFence {
+            sanitizedLines.append(String(repeating: openFence.character, count: openFence.length))
+        }
+
+        return sanitizedLines.joined(separator: "\n")
+    }
+
+    private static func parseOpeningFence(_ line: String) -> (fence: CodeFence, info: String)? {
+        // CommonMark §4.5: code fences may be indented by at most 3 ASCII spaces (never tabs).
+        let leadingSpaces = line.prefix(while: { $0 == " " })
+        guard leadingSpaces.count <= 3 else { return nil }
+        let remainder = line.dropFirst(leadingSpaces.count)
+        guard let first = remainder.first, first == "`" || first == "~" else {
+            return nil
+        }
+        let fencePrefix = remainder.prefix(while: { $0 == first })
+        guard fencePrefix.count >= 3 else { return nil }
+        let info = String(remainder.dropFirst(fencePrefix.count))
+        if first == "`" && info.contains("`") {
+            return nil
+        }
+        return (CodeFence(character: first, length: fencePrefix.count), info)
+    }
+
+    private static func isClosingFence(_ line: String, matching openFence: CodeFence) -> Bool {
+        let leadingSpaces = line.prefix(while: { $0 == " " })
+        guard leadingSpaces.count <= 3 else { return false }
+        let remainder = line.dropFirst(leadingSpaces.count)
+        guard remainder.first == openFence.character else { return false }
+        let fencePrefix = remainder.prefix(while: { $0 == openFence.character })
+        guard fencePrefix.count >= openFence.length else { return false }
+        let trailing = remainder.dropFirst(fencePrefix.count)
+        return trailing.allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    private static func sanitizeExportedProseLine(_ line: String) -> String {
+        var current = neutralizeReferenceDefinitionIfNeeded(line)
+        // Run a small bounded convergence loop so neutralizing one image/link cannot synthesize another.
+        for _ in 0..<4 {
+            let next = sanitizeInlineImagesAndLinks(in: current, depth: 0)
+            if next == current { break }
+            current = next
+        }
+        return current
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func neutralizeReferenceDefinitionIfNeeded(_ line: String) -> String {
+        let leadingSpaces = line.prefix(while: { $0 == " " })
+        guard leadingSpaces.count <= 3 else { return line }
+        let remainder = line.dropFirst(leadingSpaces.count)
+        guard remainder.first == "[" else { return line }
+        let afterOpen = remainder.index(after: remainder.startIndex)
+        guard let closeBracket = remainder[afterOpen...].firstIndex(of: "]") else { return line }
+        let afterClose = remainder.index(after: closeBracket)
+        guard afterClose < remainder.endIndex, remainder[afterClose] == ":" else { return line }
+
+        let label = String(remainder[afterOpen..<closeBracket])
+        let targetPart = String(remainder[remainder.index(after: afterClose)...])
+        if let safeURL = safeHTTPSLinkDestination(targetPart) {
+            return "\(leadingSpaces)[\(label)]: \(safeURL)"
+        }
+        let trimmedTarget = targetPart.trimmingCharacters(in: .whitespacesAndNewlines)
+        if looksLikeURIScheme(trimmedTarget) {
+            return "\(leadingSpaces)\\[\(label)\\]:"
+        }
+        return "\(leadingSpaces)\\[\(label)\\]:\(targetPart)"
+    }
+
+    private static func looksLikeURIScheme(_ value: String) -> Bool {
+        var stripped = value
+        if stripped.hasPrefix("<") {
+            stripped.removeFirst()
+        }
+        guard let firstToken = stripped.split(whereSeparator: { $0.isWhitespace }).first else {
+            return false
+        }
+        guard let colonIndex = firstToken.firstIndex(of: ":") else { return false }
+        let schemePart = firstToken[..<colonIndex]
+        guard !schemePart.isEmpty else { return false }
+        return schemePart.unicodeScalars.allSatisfy { scalar in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "+" || scalar == "-" || scalar == "."
+        }
+    }
+
+    private static func sanitizeInlineImagesAndLinks(in line: String, depth: Int) -> String {
+        guard line.contains("[") else { return line }
+        guard depth < 8 else {
+            return line
+                .replacingOccurrences(of: "![", with: "\\![")
+                .replacingOccurrences(of: "[", with: "\\[")
+                .replacingOccurrences(of: "]", with: "\\]")
+        }
+
+        let matchingBrackets = buildMatchingBracketMap(in: line)
+        let matchingParens = buildMatchingParenMap(in: line)
+        let lastCloseAngle = line.lastIndex(of: ">")
+
+        var output = ""
+        output.reserveCapacity(line.count)
+        var index = line.startIndex
+
+        while index < line.endIndex {
+            let ch = line[index]
+
+            if ch == "\\" {
+                let next = line.index(after: index)
+                if next < line.endIndex {
+                    output.append(ch)
+                    output.append(line[next])
+                    index = line.index(after: next)
+                    continue
+                }
+            }
+
+            let isImage: Bool
+            let openBracketIndex: String.Index
+            if ch == "!" {
+                let next = line.index(after: index)
+                if next < line.endIndex && line[next] == "[" {
+                    isImage = true
+                    openBracketIndex = next
+                } else {
+                    output.append(ch)
+                    index = next
+                    continue
+                }
+            } else if ch == "[" {
+                isImage = false
+                openBracketIndex = index
+            } else {
+                output.append(ch)
+                index = line.index(after: index)
+                continue
+            }
+
+            let labelStart = line.index(after: openBracketIndex)
+            guard let closeBracketIndex = matchingBrackets[openBracketIndex] else {
+                output.append(isImage ? "\\![" : "\\[")
+                index = labelStart
+                continue
+            }
+
+            let afterClose = line.index(after: closeBracketIndex)
+            let rawLabel = String(line[labelStart..<closeBracketIndex])
+
+            if afterClose < line.endIndex && line[afterClose] == "(" {
+                if let closeParenIndex = resolveClosingParen(
+                    in: line,
+                    openParenIndex: afterClose,
+                    matchingParens: matchingParens,
+                    lastCloseAngle: lastCloseAngle
+                ) {
+                    let targetStart = line.index(after: afterClose)
+                    let rawTarget = String(line[targetStart..<closeParenIndex])
+                    let sanitizedLabel = sanitizeInlineImagesAndLinks(in: rawLabel, depth: depth + 1)
+                    if isImage {
+                        output.append(sanitizedLabel)
+                    } else if let safeURL = safeHTTPSLinkDestination(rawTarget) {
+                        output.append("[\(sanitizedLabel)](\(safeURL))")
+                    } else {
+                        output.append(sanitizedLabel)
+                    }
+                    index = line.index(after: closeParenIndex)
+                    continue
+                }
+                output.append(isImage ? "\\![" : "\\[")
+                index = labelStart
+                continue
+            }
+
+            if isImage && afterClose < line.endIndex && line[afterClose] == "[" {
+                if let closeRefIndex = matchingBrackets[afterClose] {
+                    let sanitizedLabel = sanitizeInlineImagesAndLinks(in: rawLabel, depth: depth + 1)
+                    output.append(sanitizedLabel)
+                    index = line.index(after: closeRefIndex)
+                    continue
+                }
+            }
+
+            output.append(isImage ? "\\![" : "[")
+            index = labelStart
+        }
+
+        return output
+    }
+
+    private static func buildMatchingBracketMap(in text: String) -> [String.Index: String.Index] {
+        var map: [String.Index: String.Index] = [:]
+        var stack: [String.Index] = []
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch == "\\" {
+                let next = text.index(after: idx)
+                if next < text.endIndex {
+                    idx = text.index(after: next)
+                    continue
+                }
+            }
+            if ch == "[" {
+                stack.append(idx)
+            } else if ch == "]", let openIdx = stack.popLast() {
+                map[openIdx] = idx
+            }
+            idx = text.index(after: idx)
+        }
+        return map
+    }
+
+    private static func buildMatchingParenMap(in text: String) -> [String.Index: String.Index] {
+        var map: [String.Index: String.Index] = [:]
+        var stack: [String.Index] = []
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch == "\\" {
+                let next = text.index(after: idx)
+                if next < text.endIndex {
+                    idx = text.index(after: next)
+                    continue
+                }
+            }
+            if ch == "(" {
+                stack.append(idx)
+            } else if ch == ")", let openIdx = stack.popLast() {
+                map[openIdx] = idx
+            }
+            idx = text.index(after: idx)
+        }
+        return map
+    }
+
+    private static func resolveClosingParen(
+        in line: String,
+        openParenIndex: String.Index,
+        matchingParens: [String.Index: String.Index],
+        lastCloseAngle: String.Index?
+    ) -> String.Index? {
+        var scan = line.index(after: openParenIndex)
+        while scan < line.endIndex && (line[scan] == " " || line[scan] == "\t") {
+            scan = line.index(after: scan)
+        }
+        if scan < line.endIndex && line[scan] == "<" {
+            guard let lastAngle = lastCloseAngle, scan < lastAngle else { return nil }
+            var idx = line.index(after: scan)
+            var foundAngleClose = false
+            while idx < line.endIndex {
+                let ch = line[idx]
+                if ch == "\\" {
+                    let next = line.index(after: idx)
+                    if next < line.endIndex {
+                        idx = line.index(after: next)
+                        continue
+                    }
+                }
+                if ch == ">" {
+                    foundAngleClose = true
+                    idx = line.index(after: idx)
+                    break
+                }
+                idx = line.index(after: idx)
+            }
+            guard foundAngleClose else { return nil }
+            while idx < line.endIndex {
+                let ch = line[idx]
+                if ch == "\\" {
+                    let next = line.index(after: idx)
+                    if next < line.endIndex {
+                        idx = line.index(after: next)
+                        continue
+                    }
+                }
+                if ch == ")" {
+                    return idx
+                }
+                idx = line.index(after: idx)
+            }
+            return nil
+        }
+        return matchingParens[openParenIndex]
+    }
+
+    private static func safeHTTPSLinkDestination(_ rawTarget: String) -> String? {
+        let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let destination: String
+        if trimmed.hasPrefix("<") {
+            guard let closeAngle = trimmed.firstIndex(of: ">") else { return nil }
+            destination = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeAngle])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            destination = trimmed.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+        }
+
+        guard !destination.isEmpty else { return nil }
+        let forbiddenScalars = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "<>\"'\\"))
+        guard destination.unicodeScalars.allSatisfy({ !forbiddenScalars.contains($0) }) else {
+            return nil
+        }
+        guard let components = URLComponents(string: destination),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https",
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return destination
+    }
+
+    private func exportMarkdown() {
+        guard appState.isAuthenticated, !appState.authManager.isDeletingAccount else { return }
+        let capturedSessionID = appState.authManager.sessionID
+        let items = filteredItems
+        guard !items.isEmpty else { return }
+        let markdown = Self.buildSanitizedMarkdownExport(items: items)
 
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyyy-MM-dd-HHmm"
@@ -856,21 +1342,37 @@ public struct RecentAnswersView: View {
         }
 
         let response = panel.runModal()
-        guard response == .OK, let destinationURL = panel.url else { return }
+        guard response == .OK,
+              let destinationURL = panel.url,
+              Self.canCommitExport(
+                  isAuthenticated: appState.isAuthenticated,
+                  currentSessionID: appState.authManager.sessionID,
+                  capturedSessionID: capturedSessionID,
+                  isDeletingAccount: appState.authManager.isDeletingAccount
+              ) else {
+            return
+        }
         do {
             try Data(markdown.utf8).write(to: destinationURL, options: .atomic)
+            exportErrorMessage = nil
+            exportedMarkdownIsError = false
             exportedMarkdownFeedback = "Saved .md"
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_800_000_000)
-                exportedMarkdownFeedback = nil
+                if !exportedMarkdownIsError {
+                    exportedMarkdownFeedback = nil
+                }
             }
         } catch {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(markdown, forType: .string)
-            exportedMarkdownFeedback = "Copied MD"
+            exportedMarkdownIsError = true
+            exportedMarkdownFeedback = "Export failed"
+            exportErrorMessage = "Could not save the Markdown file to the selected location. Check folder permissions and try again."
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_800_000_000)
-                exportedMarkdownFeedback = nil
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                if exportedMarkdownIsError {
+                    exportedMarkdownFeedback = nil
+                    exportedMarkdownIsError = false
+                }
             }
         }
     }

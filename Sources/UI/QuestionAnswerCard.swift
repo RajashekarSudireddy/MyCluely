@@ -12,11 +12,14 @@ public struct MarkdownAnswerView: View {
         self.lineSpacing = lineSpacing
     }
 
-    private enum MarkdownBlock: Identifiable {
+    public static let maxRenderedCharacterCount = 64_000
+    public static let truncationNotice = "[Answer truncated for display]"
+
+    public enum MarkdownBlock: Identifiable, Equatable {
         case prose(id: Int, text: String)
         case code(id: Int, language: String?, code: String)
 
-        var id: Int {
+        public var id: Int {
             switch self {
             case .prose(let id, _), .code(let id, _, _):
                 return id
@@ -37,6 +40,7 @@ public struct MarkdownAnswerView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.openURL, OpenURLAction { _ in .discarded })
     }
 
     @ViewBuilder
@@ -59,9 +63,23 @@ public struct MarkdownAnswerView: View {
         MarkdownCodeBlockView(language: language, code: code, fontSize: fontSize, lineSpacing: lineSpacing)
     }
 
-    private static func parseBlocks(from rawText: String) -> [MarkdownBlock] {
+    public static func parseBlocks(from rawText: String) -> [MarkdownBlock] {
         guard !rawText.isEmpty else { return [] }
-        let lines = rawText.components(separatedBy: "\n")
+        let boundedText: String
+        let wasTruncated: Bool
+        if let cutoff = rawText.index(
+            rawText.startIndex,
+            offsetBy: maxRenderedCharacterCount,
+            limitedBy: rawText.endIndex
+        ), cutoff < rawText.endIndex {
+            boundedText = String(rawText[..<cutoff])
+            wasTruncated = true
+        } else {
+            boundedText = rawText
+            wasTruncated = false
+        }
+
+        let lines = boundedText.components(separatedBy: "\n")
         var blocks: [MarkdownBlock] = []
         var proseLines: [String] = []
         var codeLines: [String] = []
@@ -70,22 +88,18 @@ public struct MarkdownAnswerView: View {
         var nextID = 0
 
         func flushProse() {
-            var trimmedLines = proseLines
-            while let first = trimmedLines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
-                trimmedLines.removeFirst()
+            defer { proseLines.removeAll(keepingCapacity: true) }
+            guard let firstNonBlank = proseLines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+                  let lastNonBlank = proseLines.lastIndex(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                return
             }
-            while let last = trimmedLines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
-                trimmedLines.removeLast()
-            }
-            proseLines.removeAll()
-            guard !trimmedLines.isEmpty else { return }
-            blocks.append(.prose(id: nextID, text: trimmedLines.joined(separator: "\n")))
+            blocks.append(.prose(id: nextID, text: proseLines[firstNonBlank...lastNonBlank].joined(separator: "\n")))
             nextID += 1
         }
 
         func flushCode() {
             let content = codeLines.joined(separator: "\n")
-            codeLines.removeAll()
+            codeLines.removeAll(keepingCapacity: true)
             let lang = codeLanguage
             codeLanguage = nil
             guard !content.isEmpty || lang != nil else { return }
@@ -94,7 +108,7 @@ public struct MarkdownAnswerView: View {
         }
 
         for line in lines {
-            let trimmedFence = line.trimmingCharacters(in: .whitespaces)
+            let trimmedFence = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedFence.hasPrefix("```") {
                 if inCodeBlock {
                     flushCode()
@@ -121,21 +135,34 @@ public struct MarkdownAnswerView: View {
             flushProse()
         }
 
-        if blocks.isEmpty {
-            return [.prose(id: 0, text: rawText)]
+        if wasTruncated {
+            blocks.append(.prose(id: nextID, text: truncationNotice))
+        } else if blocks.isEmpty {
+            return [.prose(id: 0, text: boundedText)]
         }
         return blocks
     }
 
     public static func buildAttributedString(from rawText: String, fontSize: CGFloat = 12.5) -> AttributedString? {
         guard !rawText.isEmpty else { return nil }
-        let lines = rawText.components(separatedBy: "\n")
+        let boundedText: String
+        if let cutoff = rawText.index(
+            rawText.startIndex,
+            offsetBy: maxRenderedCharacterCount,
+            limitedBy: rawText.endIndex
+        ), cutoff < rawText.endIndex {
+            boundedText = String(rawText[..<cutoff]) + "\n\n" + truncationNotice
+        } else {
+            boundedText = rawText
+        }
+
+        let lines = boundedText.components(separatedBy: "\n")
         var result = AttributedString()
         var inCodeBlock = false
         var appendedLineCount = 0
 
         for line in lines {
-            let trimmedFence = line.trimmingCharacters(in: .whitespaces)
+            let trimmedFence = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedFence.hasPrefix("```") {
                 inCodeBlock.toggle()
                 continue
@@ -159,6 +186,8 @@ public struct MarkdownAnswerView: View {
                 markdown: normalized.text,
                 options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
             ) {
+                parsed.link = nil
+                parsed.imageURL = nil
                 let codeRanges = parsed.runs.compactMap { run -> Range<AttributedString.Index>? in
                     guard let intent = run.inlinePresentationIntent, intent.contains(.code) else {
                         return nil
@@ -179,6 +208,8 @@ public struct MarkdownAnswerView: View {
             }
         }
 
+        result.link = nil
+        result.imageURL = nil
         return result
     }
 
