@@ -580,9 +580,7 @@ public final class AppState: ObservableObject {
             .store(in: &cancellables)
 
         if authManager.isAuthenticated && authManager.isFirebaseConfigured {
-            Task { @MainActor [weak self] in
-                await self?.authManager.refreshFromCloudOnLaunch()
-            }
+            authManager.scheduleLaunchCloudRefresh()
         }
     }
     

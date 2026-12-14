@@ -33,6 +33,8 @@ public final class AuthManager: ObservableObject {
     private weak var boundAppState: AppState?
     private var targetAppState: AppState { boundAppState ?? AppState.shared }
     private var cloudSyncTask: Task<Void, Never>?
+    private var launchRefreshTask: Task<Void, Never>?
+    private var authAttemptID: UInt64 = 0
     private var lastKnownCreatedAt: Date?
     private var lastKnownSettings: SyncedUserSettings?
 
@@ -135,6 +137,29 @@ public final class AuthManager: ObservableObject {
         storage.saveGoogleClientId(value)
     }
 
+    // MARK: - Auth Attempt Fencing
+
+    private func beginAuthAttempt() throws -> UInt64 {
+        guard !isLoading, !isAuthenticated else {
+            throw AuthError.backendError(
+                isAuthenticated
+                    ? "Already signed in. Please sign out before starting another sign-in."
+                    : "Another authentication request is already in progress."
+            )
+        }
+        authAttemptID &+= 1
+        let captured = authAttemptID
+        self.errorMessage = nil
+        self.isLoading = true
+        return captured
+    }
+
+    private func verifyAuthAttemptActive(_ capturedAttemptID: UInt64) throws {
+        guard self.authAttemptID == capturedAttemptID, !self.isAuthenticated, !Task.isCancelled else {
+            throw CancellationError()
+        }
+    }
+
     // MARK: - Email / Password Sign Up
 
     public func signUpWithEmail(
@@ -143,9 +168,12 @@ public final class AuthManager: ObservableObject {
         confirmPassword: String,
         displayName: String
     ) async throws {
-        self.errorMessage = nil
-        self.isLoading = true
-        defer { self.isLoading = false }
+        let capturedAttemptID = try beginAuthAttempt()
+        defer {
+            if self.authAttemptID == capturedAttemptID {
+                self.isLoading = false
+            }
+        }
 
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -184,6 +212,7 @@ public final class AuthManager: ObservableObject {
                     password: password,
                     displayName: effectiveName
                 )
+                try verifyAuthAttemptActive(capturedAttemptID)
                 guard session.emailVerified else {
                     let error = AuthError.emailVerificationRequired
                     self.errorMessage = error.localizedDescription
@@ -193,13 +222,20 @@ public final class AuthManager: ObservableObject {
                     session: session,
                     backend: backend,
                     localAccountOverride: nil,
-                    googleSubjectId: nil
+                    googleSubjectId: nil,
+                    attemptID: capturedAttemptID
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as AuthError {
-                self.errorMessage = error.localizedDescription
+                if self.authAttemptID == capturedAttemptID {
+                    self.errorMessage = error.localizedDescription
+                }
                 throw error
             } catch {
-                self.errorMessage = error.localizedDescription
+                if self.authAttemptID == capturedAttemptID {
+                    self.errorMessage = error.localizedDescription
+                }
                 throw error
             }
             return
@@ -219,6 +255,8 @@ public final class AuthManager: ObservableObject {
             return (generatedSalt, derivedHash)
         }.value
 
+        try verifyAuthAttemptActive(capturedAttemptID)
+
         if try storage.getAccount(byEmail: trimmedEmail) != nil {
             let error = AuthError.userAlreadyExists
             self.errorMessage = error.localizedDescription
@@ -233,6 +271,7 @@ public final class AuthManager: ObservableObject {
             salt: salt
         )
 
+        try verifyAuthAttemptActive(capturedAttemptID)
         try storage.saveAccount(newAccount)
         try storage.saveActiveSession(email: trimmedEmail)
         finalizeLocalAuthentication(with: newAccount, firebaseSession: nil)
@@ -241,9 +280,12 @@ public final class AuthManager: ObservableObject {
     // MARK: - Email / Password Sign In
 
     public func signInWithEmail(email: String, password: String) async throws {
-        self.errorMessage = nil
-        self.isLoading = true
-        defer { self.isLoading = false }
+        let capturedAttemptID = try beginAuthAttempt()
+        defer {
+            if self.authAttemptID == capturedAttemptID {
+                self.isLoading = false
+            }
+        }
 
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
@@ -262,6 +304,7 @@ public final class AuthManager: ObservableObject {
         if let backend = firebaseBackend {
             do {
                 let session = try await backend.signIn(email: trimmedEmail, password: password)
+                try verifyAuthAttemptActive(capturedAttemptID)
                 let candidateLocal = try? storage.getAccount(byEmail: session.email)
                 let verifiedLocal: StoredUserAccount?
                 if let existingLocal = candidateLocal, existingLocal.authProvider == .emailPassword {
@@ -273,6 +316,7 @@ public final class AuthManager: ObservableObject {
                         let passwordMatches = (try? await Task.detached(priority: .userInitiated) {
                             try storageRef.verifyPassword(password, salt: salt, expectedHash: expectedHash)
                         }.value) ?? false
+                        try verifyAuthAttemptActive(capturedAttemptID)
                         verifiedLocal = passwordMatches ? existingLocal : nil
                     } else {
                         verifiedLocal = nil
@@ -284,13 +328,20 @@ public final class AuthManager: ObservableObject {
                     session: session,
                     backend: backend,
                     localAccountOverride: verifiedLocal,
-                    googleSubjectId: nil
+                    googleSubjectId: nil,
+                    attemptID: capturedAttemptID
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as AuthError {
-                self.errorMessage = error.localizedDescription
+                if self.authAttemptID == capturedAttemptID {
+                    self.errorMessage = error.localizedDescription
+                }
                 throw error
             } catch {
-                self.errorMessage = error.localizedDescription
+                if self.authAttemptID == capturedAttemptID {
+                    self.errorMessage = error.localizedDescription
+                }
                 throw error
             }
             return
@@ -326,6 +377,8 @@ public final class AuthManager: ObservableObject {
             return (true, nil, nil)
         }.value
 
+        try verifyAuthAttemptActive(capturedAttemptID)
+
         guard upgradedCredentials.verified else {
             let error = AuthError.incorrectPassword
             self.errorMessage = error.localizedDescription
@@ -338,6 +391,7 @@ public final class AuthManager: ObservableObject {
             account.passwordHash = upgradedHash
         }
         account.lastLoginAt = Date()
+        try verifyAuthAttemptActive(capturedAttemptID)
         try storage.saveAccount(account)
         try storage.saveActiveSession(email: trimmedEmail)
         finalizeLocalAuthentication(with: account, firebaseSession: nil)
@@ -346,9 +400,12 @@ public final class AuthManager: ObservableObject {
     // MARK: - Google Sign-In & Sign-Up
 
     public func signInWithGoogle(identity: GoogleUserIdentity) async throws {
-        self.errorMessage = nil
-        self.isLoading = true
-        defer { self.isLoading = false }
+        let capturedAttemptID = try beginAuthAttempt()
+        defer {
+            if self.authAttemptID == capturedAttemptID {
+                self.isLoading = false
+            }
+        }
 
         let trimmedEmail = identity.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let trimmedSubject = identity.subjectId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -370,6 +427,7 @@ public final class AuthManager: ObservableObject {
                     accessToken: identity.accessToken,
                     fallbackIdentity: identity
                 )
+                try verifyAuthAttemptActive(capturedAttemptID)
                 let candidateLocal = try? storage.getAccount(byEmail: session.email)
                 let compatibleLocal: StoredUserAccount? = {
                     guard let existing = candidateLocal, existing.authProvider == .google else { return nil }
@@ -384,18 +442,26 @@ public final class AuthManager: ObservableObject {
                     session: session,
                     backend: backend,
                     localAccountOverride: compatibleLocal,
-                    googleSubjectId: trimmedSubject
+                    googleSubjectId: trimmedSubject,
+                    attemptID: capturedAttemptID
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as AuthError {
-                self.errorMessage = error.localizedDescription
+                if self.authAttemptID == capturedAttemptID {
+                    self.errorMessage = error.localizedDescription
+                }
                 throw error
             } catch {
-                self.errorMessage = error.localizedDescription
+                if self.authAttemptID == capturedAttemptID {
+                    self.errorMessage = error.localizedDescription
+                }
                 throw error
             }
             return
         }
 
+        try verifyAuthAttemptActive(capturedAttemptID)
         try authenticateWithGoogle(identity: identity)
     }
 
@@ -461,13 +527,16 @@ public final class AuthManager: ObservableObject {
         session: FirebaseAuthSession,
         backend: any FirebaseBackendClient,
         localAccountOverride: StoredUserAccount?,
-        googleSubjectId: String?
+        googleSubjectId: String?,
+        attemptID: UInt64
     ) async throws {
+        try verifyAuthAttemptActive(attemptID)
         guard session.emailVerified else {
             throw AuthError.emailNotVerified
         }
         let now = Date()
         let rawExistingDoc = try await backend.fetchUserDocument(uid: session.uid, idToken: session.idToken)
+        try verifyAuthAttemptActive(attemptID)
         let normalizedSessionEmail = session.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let existingDoc: FirebaseUserDocument? = {
             guard let doc = rawExistingDoc else { return nil }
@@ -568,10 +637,12 @@ public final class AuthManager: ObservableObject {
         )
         if existingDocMismatched {
             try? await backend.deleteUserDocument(uid: session.uid, idToken: session.idToken)
+            try verifyAuthAttemptActive(attemptID)
         }
         try await backend.upsertUserDocument(document, idToken: session.idToken)
+        try verifyAuthAttemptActive(attemptID)
 
-        try storage.saveFirebaseSession(session)
+        try storage.saveFirebaseSession(session, allowWhenRevoked: true)
         try storage.saveFirebaseAccount(localStorageAccount)
         let existingLocalAtEmail = try? storage.getAccount(byEmail: session.email)
         let shouldUpdateLocalRecord: Bool = {
@@ -599,6 +670,10 @@ public final class AuthManager: ObservableObject {
         with account: StoredUserAccount,
         firebaseSession: FirebaseAuthSession?
     ) {
+        cloudSyncTask?.cancel()
+        cloudSyncTask = nil
+        launchRefreshTask?.cancel()
+        launchRefreshTask = nil
         self.firebaseSession = firebaseSession
         self.currentUser = account.toProfile()
         self.isAuthenticated = true
@@ -609,6 +684,23 @@ public final class AuthManager: ObservableObject {
         if updatesAppState {
             targetAppState.synchronizeAuthentication(using: self)
         }
+    }
+
+    @discardableResult
+    public func scheduleLaunchCloudRefresh() -> Task<Void, Never>? {
+        launchRefreshTask?.cancel()
+        launchRefreshTask = nil
+        guard isAuthenticated, isFirebaseConfigured else { return nil }
+        let expectedSessionID = self.sessionID
+        let task = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.sessionID == expectedSessionID else { return }
+            await self.refreshFromCloudOnLaunch()
+            if self.sessionID == expectedSessionID {
+                self.launchRefreshTask = nil
+            }
+        }
+        launchRefreshTask = task
+        return task
     }
 
     private func handleTerminalSessionError(_ error: AuthError, expectedSessionID: UUID) {
@@ -626,15 +718,20 @@ public final class AuthManager: ObservableObject {
         }
         let capturedSessionID = self.sessionID
         do {
-            let activeSession = try await validFirebaseSession(currentSession, using: backend, forceRefresh: true)
-            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+            let activeSession = try await validFirebaseSession(
+                currentSession,
+                using: backend,
+                expectedSessionID: capturedSessionID,
+                forceRefresh: true
+            )
+            guard self.sessionID == capturedSessionID, self.isAuthenticated, !Task.isCancelled else { return }
             guard activeSession.emailVerified else {
                 handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
                 return
             }
 
             let cloudDoc = try await backend.fetchUserDocument(uid: activeSession.uid, idToken: activeSession.idToken)
-            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+            guard self.sessionID == capturedSessionID, self.isAuthenticated, !Task.isCancelled else { return }
 
             if let cloudDoc {
                 let normalizedDocEmail = cloudDoc.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -691,6 +788,8 @@ public final class AuthManager: ObservableObject {
                 }
                 self.cloudSyncState = .synced(Date())
             }
+        } catch is CancellationError {
+            // Cancelled due to sign-out or session transition.
         } catch AuthError.sessionRevoked {
             handleTerminalSessionError(.sessionRevoked, expectedSessionID: capturedSessionID)
         } catch AuthError.emailNotVerified {
@@ -751,22 +850,32 @@ public final class AuthManager: ObservableObject {
         let capturedSessionID = self.sessionID
         cloudSyncState = .syncing
         do {
-            let activeSession = try await validFirebaseSession(currentSession, using: backend)
-            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+            let activeSession = try await validFirebaseSession(
+                currentSession,
+                using: backend,
+                expectedSessionID: capturedSessionID
+            )
+            guard self.sessionID == capturedSessionID, self.isAuthenticated, !Task.isCancelled else { return }
             guard activeSession.emailVerified else {
                 handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
                 return
             }
+            guard let liveUser = self.currentUser,
+                  activeSession.uid == liveUser.id,
+                  activeSession.uid == user.id else {
+                handleTerminalSessionError(.sessionRevoked, expectedSessionID: capturedSessionID)
+                return
+            }
 
             let now = Date()
-            let createdAt = lastKnownCreatedAt ?? user.createdAt
+            let createdAt = lastKnownCreatedAt ?? liveUser.createdAt
             let effectiveSettings = settings
                 ?? lastKnownSettings
                 ?? (updatesAppState ? targetAppState.currentSyncedSettings() : nil)
             let encrypted = try EncryptedCloudCredentials.encrypt(
-                geminiApiKey: user.geminiApiKey,
-                openaiApiKey: user.openaiApiKey,
-                openRouterApiKey: user.openRouterApiKey,
+                geminiApiKey: liveUser.geminiApiKey,
+                openaiApiKey: liveUser.openaiApiKey,
+                openRouterApiKey: liveUser.openRouterApiKey,
                 uid: activeSession.uid,
                 projectId: backend.projectId,
                 updatedAt: now
@@ -774,18 +883,18 @@ public final class AuthManager: ObservableObject {
 
             let document = FirebaseUserDocument(
                 uid: activeSession.uid,
-                email: user.email,
-                displayName: user.displayName,
-                avatarUrl: user.avatarUrl,
-                authProvider: user.authProvider,
+                email: liveUser.email,
+                displayName: liveUser.displayName,
+                avatarUrl: liveUser.avatarUrl,
+                authProvider: liveUser.authProvider,
                 settings: effectiveSettings,
                 encryptedCredentials: encrypted,
                 createdAt: createdAt,
                 updatedAt: now,
-                lastLoginAt: user.lastLoginAt
+                lastLoginAt: liveUser.lastLoginAt
             )
             try await backend.upsertUserDocument(document, idToken: activeSession.idToken)
-            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+            guard self.sessionID == capturedSessionID, self.isAuthenticated, !Task.isCancelled else { return }
             self.lastKnownCreatedAt = createdAt
             self.lastKnownSettings = effectiveSettings
             self.cloudSyncState = .synced(now)
@@ -804,11 +913,26 @@ public final class AuthManager: ObservableObject {
     private func validFirebaseSession(
         _ session: FirebaseAuthSession,
         using backend: any FirebaseBackendClient,
+        expectedSessionID: UUID,
         forceRefresh: Bool = false
     ) async throws -> FirebaseAuthSession {
-        guard forceRefresh || session.isExpired || !session.emailVerified else { return session }
+        guard self.sessionID == expectedSessionID, self.isAuthenticated, !Task.isCancelled else {
+            throw CancellationError()
+        }
+        guard forceRefresh || session.isExpired || !session.emailVerified else {
+            guard self.currentUser?.id == session.uid else {
+                throw AuthError.sessionRevoked
+            }
+            return session
+        }
         let refreshed = try await backend.refreshSession(refreshToken: session.refreshToken)
-        try? storage.saveFirebaseSession(refreshed)
+        guard self.sessionID == expectedSessionID, self.isAuthenticated, !Task.isCancelled else {
+            throw CancellationError()
+        }
+        guard refreshed.uid == session.uid, self.currentUser?.id == refreshed.uid else {
+            throw AuthError.sessionRevoked
+        }
+        try storage.saveFirebaseSession(refreshed)
         self.firebaseSession = refreshed
         return refreshed
     }
@@ -886,8 +1010,12 @@ public final class AuthManager: ObservableObject {
     }
 
     public func signOut() {
+        authAttemptID &+= 1
+        isLoading = false
         cloudSyncTask?.cancel()
         cloudSyncTask = nil
+        launchRefreshTask?.cancel()
+        launchRefreshTask = nil
         lastKnownCreatedAt = nil
         lastKnownSettings = nil
         firebaseSession = nil
@@ -910,6 +1038,9 @@ public final class AuthManager: ObservableObject {
             self.errorMessage = error.localizedDescription
             throw error
         }
+        authAttemptID &+= 1
+        launchRefreshTask?.cancel()
+        launchRefreshTask = nil
         if updatesAppState {
             targetAppState.onSessionStopRequested?()
         }
@@ -941,6 +1072,9 @@ public final class AuthManager: ObservableObject {
         }
         let capturedSessionID = self.sessionID
         let targetUID = currentUser?.id
+        authAttemptID &+= 1
+        launchRefreshTask?.cancel()
+        launchRefreshTask = nil
         if updatesAppState {
             targetAppState.onSessionStopRequested?()
         }
@@ -952,13 +1086,19 @@ public final class AuthManager: ObservableObject {
                 throw AuthError.sessionRevoked
             }
             do {
-                let activeSession = try await validFirebaseSession(currentSession, using: backend)
+                let activeSession = try await validFirebaseSession(
+                    currentSession,
+                    using: backend,
+                    expectedSessionID: capturedSessionID
+                )
                 guard activeSession.emailVerified else {
                     throw AuthError.emailNotVerified
                 }
                 try await backend.deleteUserDocument(uid: activeSession.uid, idToken: activeSession.idToken)
                 try await backend.deleteAuthAccount(idToken: activeSession.idToken)
                 cloudAccountDeleted = true
+            } catch is CancellationError {
+                throw CancellationError()
             } catch AuthError.sessionRevoked {
                 handleTerminalSessionError(.sessionRevoked, expectedSessionID: capturedSessionID)
                 throw AuthError.sessionRevoked

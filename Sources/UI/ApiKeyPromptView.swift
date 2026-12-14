@@ -117,6 +117,15 @@ public struct ApiKeyPromptView: View {
         .onAppear {
             syncInputKeyForProvider()
         }
+        .onChange(of: authManager.sessionID) { _, _ in
+            inputKey = ""
+            showKey = false
+            pasteFeedback = false
+            errorMessage = nil
+            verificationMessage = nil
+            isVerifying = false
+            selectedProvider = appState.requiredAPIKeyProvider
+        }
         .onChange(of: appState.requiredAPIKeyProvider) { _, provider in
             selectedProvider = provider
             errorMessage = nil
@@ -440,10 +449,16 @@ public struct ApiKeyPromptView: View {
         case .openAI: verificationProvider = .openAI
         case .openRouter: verificationProvider = .openRouter
         }
+        let capturedSessionID = authManager.sessionID
         isVerifying = true
         Task { @MainActor in
-            defer { isVerifying = false }
+            defer {
+                if authManager.sessionID == capturedSessionID {
+                    isVerifying = false
+                }
+            }
             let result = await AnswerService.shared.verifyAPIKey(trimmed, provider: verificationProvider)
+            guard authManager.sessionID == capturedSessionID else { return }
             if result.isValid {
                 verificationMessage = result.message
             } else {

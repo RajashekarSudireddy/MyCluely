@@ -40,11 +40,66 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     var failNextDeleteDocumentError: AuthError?
     var failNextDeleteAuthError: AuthError?
     var deletedUids: [String] = []
+    var overrideNextRefreshedUid: String?
+    private var suspendNextRefresh = false
+    private var refreshResumeContinuation: CheckedContinuation<Void, Never>?
+    private var refreshEnteredContinuation: CheckedContinuation<Void, Never>?
+    private var suspendNextSignIn = false
+    private var signInResumeContinuation: CheckedContinuation<Void, Never>?
+    private var signInEnteredContinuation: CheckedContinuation<Void, Never>?
 
     private func syncLocked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
         return try body()
+    }
+
+    func armRefreshBarrier() {
+        syncLocked { suspendNextRefresh = true }
+    }
+
+    func waitForRefreshEntry() async {
+        await withCheckedContinuation { cont in
+            let alreadyEntered = syncLocked { () -> Bool in
+                if refreshResumeContinuation != nil { return true }
+                refreshEnteredContinuation = cont
+                return false
+            }
+            if alreadyEntered { cont.resume() }
+        }
+    }
+
+    func releaseRefreshBarrier() {
+        let cont = syncLocked { () -> CheckedContinuation<Void, Never>? in
+            let c = refreshResumeContinuation
+            refreshResumeContinuation = nil
+            return c
+        }
+        cont?.resume()
+    }
+
+    func armSignInBarrier() {
+        syncLocked { suspendNextSignIn = true }
+    }
+
+    func waitForSignInEntry() async {
+        await withCheckedContinuation { cont in
+            let alreadyEntered = syncLocked { () -> Bool in
+                if signInResumeContinuation != nil { return true }
+                signInEnteredContinuation = cont
+                return false
+            }
+            if alreadyEntered { cont.resume() }
+        }
+    }
+
+    func releaseSignInBarrier() {
+        let cont = syncLocked { () -> CheckedContinuation<Void, Never>? in
+            let c = signInResumeContinuation
+            signInResumeContinuation = nil
+            return c
+        }
+        cont?.resume()
     }
 
     func markEmailVerified(_ email: String) {
@@ -107,6 +162,24 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     }
 
     func signIn(email: String, password: String) async throws -> FirebaseAuthSession {
+        let shouldSuspend = syncLocked { () -> Bool in
+            if suspendNextSignIn {
+                suspendNextSignIn = false
+                return true
+            }
+            return false
+        }
+        if shouldSuspend {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let enteredCont = syncLocked { () -> CheckedContinuation<Void, Never>? in
+                    signInResumeContinuation = cont
+                    let c = signInEnteredContinuation
+                    signInEnteredContinuation = nil
+                    return c
+                }
+                enteredCont?.resume()
+            }
+        }
         let (session, isVerified) = try syncLocked { () -> (FirebaseAuthSession, Bool) in
             if let err = failNextSignInError {
                 failNextSignInError = nil
@@ -178,7 +251,25 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     }
 
     func refreshSession(refreshToken: String) async throws -> FirebaseAuthSession {
-        try syncLocked {
+        let shouldSuspend = syncLocked { () -> Bool in
+            if suspendNextRefresh {
+                suspendNextRefresh = false
+                return true
+            }
+            return false
+        }
+        if shouldSuspend {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let enteredCont = syncLocked { () -> CheckedContinuation<Void, Never>? in
+                    refreshResumeContinuation = cont
+                    let c = refreshEnteredContinuation
+                    refreshEnteredContinuation = nil
+                    return c
+                }
+                enteredCont?.resume()
+            }
+        }
+        return try syncLocked {
             refreshCount += 1
             if let err = failNextRefreshError {
                 failNextRefreshError = nil
@@ -190,10 +281,19 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
             guard verifiedEmails.contains(existing.email) else {
                 throw AuthError.emailNotVerified
             }
-            var updated = existing
-            updated.idToken = "refreshed-token-\(refreshCount)"
-            updated.expiresAt = Date().addingTimeInterval(3600)
-            updated.emailVerified = true
+            let targetUid = overrideNextRefreshedUid ?? existing.uid
+            overrideNextRefreshedUid = nil
+            let updated = FirebaseAuthSession(
+                uid: targetUid,
+                email: existing.email,
+                displayName: existing.displayName,
+                avatarUrl: existing.avatarUrl,
+                authProvider: existing.authProvider,
+                idToken: "refreshed-token-\(refreshCount)",
+                refreshToken: existing.refreshToken,
+                expiresAt: Date().addingTimeInterval(3600),
+                emailVerified: true
+            )
             sessionsByUid[existing.uid] = updated
             return updated
         }
@@ -638,6 +738,7 @@ struct AuthManagerTestsRunner {
             salt: salt,
             geminiApiKey: "stale-local-gemini-key"
         ))
+        fbManagerB2.signOut()
         try await fbManagerB2.signInWithGoogle(identity: GoogleUserIdentity(
             email: conflictingEmail,
             displayName: "Conflict Resolved Google",
@@ -653,6 +754,7 @@ struct AuthManagerTestsRunner {
         let relaunchedConflictGoogle = AuthManager(storage: fbStorageB, updatesAppState: false, firebaseBackend: fbBackend)
         check(relaunchedConflictGoogle.isAuthenticated && relaunchedConflictGoogle.currentUser?.authProvider == .google && relaunchedConflictGoogle.currentUser?.id == fbManagerB2.firebaseSession?.uid, "Launch restore restores UID-isolated Firebase Google account cleanly")
 
+        fbManagerB2.signOut()
         try fbStorageB.saveAccount(StoredUserAccount(
             email: conflictingEmail,
             displayName: "Stale Subject Google",
@@ -673,6 +775,7 @@ struct AuthManagerTestsRunner {
         check(try fbStorageB.getAccount(byEmail: conflictingEmail)?.googleSubjectId == "old-stale-subject", "Unrelated local stale-subject Google record is not clobbered")
 
         // Google Sign-In via Firebase IdP
+        fbManagerB2.signOut()
         let fbGoogleEmail = ["fbgoogle", "example.com"].joined(separator: "@")
         let fbGoogleAvatar = ["https://example.com", "avatar.png"].joined(separator: "/")
         let fbGoogleIdTok = ["mock", "google", "id", "1"].joined(separator: "-")
@@ -735,10 +838,14 @@ struct AuthManagerTestsRunner {
         let googleUid = fbManagerB2.firebaseSession!.uid
         check(fbBackend.documentsByUid[googleUid]?.authProvider == .google, "Firebase Google sign-in creates Firestore user document")
 
-        // Error propagation check
+        // Error propagation check (using signed-out manager so backend error is exercised)
+        let errPropSuite = suiteName + ".err-prop"
+        let errPropDefaults = UserDefaults(suiteName: errPropSuite)!
+        defer { errPropDefaults.removePersistentDomain(forName: errPropSuite) }
+        let errPropManager = AuthManager(storage: AuthStorage(defaults: errPropDefaults, credentials: MemoryCredentials()), updatesAppState: false, firebaseBackend: fbBackend)
         fbBackend.failNextSignInError = .backendError("Too many sign-in attempts. Please wait a moment and try again.")
         do {
-            try await fbManagerB2.signInWithEmail(email: fbEmail, password: password)
+            try await errPropManager.signInWithEmail(email: fbEmail, password: password)
             preconditionFailure("Expected backend error to propagate")
         } catch AuthError.backendError { }
 
@@ -1307,6 +1414,7 @@ struct AuthManagerTestsRunner {
         check(try migStorage.getAccount(byEmail: mismatchPwEmail)?.geminiApiKey == "victim-local-gemini-secret", "Saving Firebase key must not scrub unrelated offline local account")
 
         // (b) Firebase signInWithEmail against a local Google account must NOT steal local Google keys or clobber it
+        migManager.signOut()
         let localGoogleCollisionEmail = ["local-google-collision", "example.com"].joined(separator: "@")
         try migStorage.saveAccount(StoredUserAccount(
             id: "local-google-id-2",
@@ -1329,6 +1437,7 @@ struct AuthManagerTestsRunner {
         check(try migStorage.getAccount(byEmail: localGoogleCollisionEmail)?.authProvider == .google && migStorage.getAccount(byEmail: localGoogleCollisionEmail)?.geminiApiKey == "local-google-gemini-secret", "Firebase email sign-in must not clobber local Google account")
 
         // (c) Firebase signInWithEmail with MATCHING local password DOES migrate keys cleanly and scrubs local secrets
+        migManager.signOut()
         let matchingPwEmail = ["matching-local", "example.com"].joined(separator: "@")
         let sharedOwnerPw = ["owner", "shared", "pass", "789"].joined(separator: "-")
         let ownerSalt = try migStorage.generateSalt()
@@ -1368,6 +1477,7 @@ struct AuthManagerTestsRunner {
         check(scrubbedLocal?.id == matchingFbUid && scrubbedLocal?.geminiApiKey == nil && scrubbedLocal?.passwordHash == nil, "Migrated local account secrets must be scrubbed after verified migration")
 
         // (d) Firebase signInWithGoogle rejects pre-PKCE nil/empty googleSubjectId local records (no key migration, no clobber) while migrating matching non-empty subject
+        migManager.signOut()
         let fbPrePkceEmail = ["fb-pre-pkce", "example.com"].joined(separator: "@")
         try migStorage.saveAccount(StoredUserAccount(
             id: "pre-pkce-local-id",
@@ -1390,6 +1500,7 @@ struct AuthManagerTestsRunner {
         check(migManager.currentUser?.geminiApiKey == nil, "Firebase signInWithGoogle must not migrate keys from pre-PKCE nil googleSubjectId local record")
         check(try migStorage.getAccount(byEmail: fbPrePkceEmail)?.geminiApiKey == "pre-pkce-secret-gemini" && migStorage.getAccount(byEmail: fbPrePkceEmail)?.googleSubjectId == nil, "Pre-PKCE nil-subject local record must not be silently bound or clobbered")
 
+        migManager.signOut()
         let fbBoundMigEmail = ["fb-bound-mig", "example.com"].joined(separator: "@")
         try migStorage.saveAccount(StoredUserAccount(
             id: "bound-local-google-id",
@@ -1482,7 +1593,7 @@ struct AuthManagerTestsRunner {
             refreshToken: mismatchRef,
             expiresAt: Date().addingTimeInterval(3600),
             emailVerified: true
-        ))
+        ), allowWhenRevoked: true)
         try revStorage.saveActiveSession(email: revEmail)
         let uidMismatchInit = AuthManager(storage: revStorage, updatesAppState: false, firebaseBackend: revBackend)
         check(!uidMismatchInit.isAuthenticated && uidMismatchInit.currentUser == nil && uidMismatchInit.firebaseSession == nil, "Firebase-mode AuthManager.init must fail closed on UID mismatch")
@@ -1498,7 +1609,7 @@ struct AuthManagerTestsRunner {
             refreshToken: mismatchRef,
             expiresAt: Date().addingTimeInterval(3600),
             emailVerified: true
-        ))
+        ), allowWhenRevoked: true)
         try revStorage.saveActiveSession(email: revEmail)
         let emailMismatchInit = AuthManager(storage: revStorage, updatesAppState: false, firebaseBackend: revBackend)
         check(!emailMismatchInit.isAuthenticated && emailMismatchInit.currentUser == nil && emailMismatchInit.firebaseSession == nil, "Firebase-mode AuthManager.init must fail closed on email mismatch")
@@ -1614,5 +1725,203 @@ struct AuthManagerTestsRunner {
         check(!revManager.isAuthenticated && revManager.currentUser == nil && revManager.firebaseSession == nil && revState.apiKey.isEmpty, "deleteCurrentAccountAsync must still sign out and wipe RAM keys even if local storage deletion throws after cloud deletion")
         check(try revStorage.getActiveSessionEmail() == nil, "deleteCurrentAccountAsync post-cloud-delete signOut must clear persisted session")
         print("PASS: sessionRevoked mapping, fail-closed Firebase init, forced launch refresh, and deletion fail-closed hardening")
+
+        // Regression suite (Fix 5): session fencing, revocation-guarded Firebase session writes, tracked launch refresh, and authAttemptID serialization
+        let fenceSuite = suiteName + ".fix5-fencing"
+        let fenceDefaults = UserDefaults(suiteName: fenceSuite)!
+        defer { fenceDefaults.removePersistentDomain(forName: fenceSuite) }
+        let fenceCreds = MemoryCredentials()
+        let fenceStorage = AuthStorage(defaults: fenceDefaults, credentials: fenceCreds)
+        let fenceBackend = MockFirebaseBackend()
+        let fenceManager = AuthManager(storage: fenceStorage, updatesAppState: true, firebaseBackend: fenceBackend)
+        let fenceState = AppState(authManager: fenceManager, defaults: fenceDefaults)
+        let fenceEmailA = ["fence-alpha", "example.com"].joined(separator: "@")
+        let fenceEmailB = ["fence-beta", "example.com"].joined(separator: "@")
+        let fenceIdTokA = ["mock", "google", "id", "fenceA"].joined(separator: "-")
+        let fenceAccTokA = ["mock", "google", "acc", "fenceA"].joined(separator: "-")
+        let fenceIdTokB = ["mock", "google", "id", "fenceB"].joined(separator: "-")
+        let fenceAccTokB = ["mock", "google", "acc", "fenceB"].joined(separator: "-")
+
+        // (b) AuthStorage.saveFirebaseSession rejects writes while mycluely_session_revoked == true unless allowWhenRevoked: true
+        try fenceStorage.clearActiveSession()
+        let revokedTestTok = ["tok", "revoked-write"].joined(separator: "-")
+        let revokedTestRef = ["ref", "revoked-write"].joined(separator: "-")
+        let sampleRevokedSession = FirebaseAuthSession(
+            uid: "uid-revoked-write",
+            email: fenceEmailA,
+            displayName: "Revoked Write",
+            authProvider: .google,
+            idToken: revokedTestTok,
+            refreshToken: revokedTestRef,
+            expiresAt: Date().addingTimeInterval(3600),
+            emailVerified: true
+        )
+        do {
+            try fenceStorage.saveFirebaseSession(sampleRevokedSession)
+            preconditionFailure("AuthStorage.saveFirebaseSession must reject writes when mycluely_session_revoked == true")
+        } catch AuthError.sessionRevoked { }
+        check(fenceCreds.values["firebase_auth_session_v1"] == nil, "Rejected revoked session write must not persist firebase_auth_session_v1")
+        try fenceStorage.saveFirebaseSession(sampleRevokedSession, allowWhenRevoked: true)
+        check(fenceCreds.values["firebase_auth_session_v1"] != nil, "Explicit allowWhenRevoked: true succeeds on fresh sign-in")
+        try fenceStorage.clearActiveSession()
+
+        // (a1) Stale in-flight validFirebaseSession refresh completing after signOut() must NOT resurrect firebase_auth_session_v1 or self.firebaseSession
+        try await fenceManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: fenceEmailA,
+            displayName: "Fence Alpha",
+            subjectId: "fence-sub-a",
+            emailVerified: true,
+            idToken: fenceIdTokA,
+            accessToken: fenceAccTokA
+        ))
+        fenceBackend.armRefreshBarrier()
+        let staleSignOutRefresh = Task { @MainActor in
+            await fenceManager.refreshFromCloudOnLaunch()
+        }
+        await fenceBackend.waitForRefreshEntry()
+        fenceManager.signOut()
+        fenceBackend.releaseRefreshBarrier()
+        await staleSignOutRefresh.value
+        check(!fenceManager.isAuthenticated && fenceManager.firebaseSession == nil, "Stale refresh after signOut must not repopulate self.firebaseSession")
+        check(try fenceCreds.values["firebase_auth_session_v1"] == nil && fenceStorage.getFirebaseSession() == nil, "Stale refresh after signOut must not resurrect firebase_auth_session_v1 in storage")
+
+        // (a2) Stale in-flight validFirebaseSession refresh for User A completing after User B signs in must NOT overwrite User B's session
+        try await fenceManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: fenceEmailA,
+            displayName: "Fence Alpha",
+            subjectId: "fence-sub-a",
+            emailVerified: true,
+            idToken: fenceIdTokA,
+            accessToken: fenceAccTokA
+        ))
+        fenceBackend.armRefreshBarrier()
+        let crossAccountRefresh = Task { @MainActor in
+            await fenceManager.refreshFromCloudOnLaunch()
+        }
+        await fenceBackend.waitForRefreshEntry()
+        fenceManager.signOut()
+        try await fenceManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: fenceEmailB,
+            displayName: "Fence Beta",
+            subjectId: "fence-sub-b",
+            emailVerified: true,
+            idToken: fenceIdTokB,
+            accessToken: fenceAccTokB
+        ))
+        let fenceUidB = fenceManager.firebaseSession!.uid
+        fenceBackend.releaseRefreshBarrier()
+        await crossAccountRefresh.value
+        check(fenceManager.isAuthenticated && fenceManager.currentUser?.id == fenceUidB && fenceManager.firebaseSession?.uid == fenceUidB, "Stale User A refresh must not overwrite User B in-memory session")
+        check(try fenceStorage.getFirebaseSession()?.uid == fenceUidB, "Stale User A refresh must not overwrite User B stored Firebase session")
+
+        // (c) performCloudSync refuses to upload when refreshed activeSession.uid != user.id
+        var expiredCheckSess = fenceManager.firebaseSession!
+        expiredCheckSess.expiresAt = Date().addingTimeInterval(-120)
+        try fenceStorage.saveFirebaseSession(expiredCheckSess)
+        let uidMismatchSyncManager = AuthManager(storage: fenceStorage, updatesAppState: false, firebaseBackend: fenceBackend)
+        try uidMismatchSyncManager.saveGeminiApiKey("user-b-private-key")
+        fenceBackend.overrideNextRefreshedUid = "attacker-mismatched-uid"
+        await uidMismatchSyncManager.syncCloudState()
+        check(fenceBackend.documentsByUid["attacker-mismatched-uid"] == nil, "performCloudSync must refuse to upload user keys when activeSession.uid != user.id")
+        check(!uidMismatchSyncManager.isAuthenticated && uidMismatchSyncManager.firebaseSession == nil, "performCloudSync UID mismatch must fail closed and sign out")
+
+        // (d) scheduleLaunchCloudRefresh cancels cleanly on signOut()
+        fenceManager.signOut()
+        try await fenceManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: fenceEmailA,
+            displayName: "Fence Alpha",
+            subjectId: "fence-sub-a",
+            emailVerified: true,
+            idToken: fenceIdTokA,
+            accessToken: fenceAccTokA
+        ))
+        fenceBackend.armRefreshBarrier()
+        guard let trackedLaunchTask = fenceManager.scheduleLaunchCloudRefresh() else {
+            preconditionFailure("scheduleLaunchCloudRefresh must return a tracked task when authenticated in Firebase mode")
+        }
+        await fenceBackend.waitForRefreshEntry()
+        fenceManager.signOut()
+        check(trackedLaunchTask.isCancelled, "signOut() must cancel tracked launchRefreshTask")
+        fenceBackend.releaseRefreshBarrier()
+        await trackedLaunchTask.value
+        check(!fenceManager.isAuthenticated && fenceManager.firebaseSession == nil && fenceCreds.values["firebase_auth_session_v1"] == nil, "Cancelled launchRefreshTask must not mutate session or storage")
+
+        // (e) Concurrent auth calls & overlapping sign-in with signOut()/another login fenced by authAttemptID
+        let attemptEmailA = ["attempt-a", "example.com"].joined(separator: "@")
+        let attemptEmailB = ["attempt-b", "example.com"].joined(separator: "@")
+        do {
+            try await fenceManager.signUpWithEmail(email: attemptEmailA, password: password, confirmPassword: password, displayName: "Attempt A")
+            preconditionFailure("Expected emailVerificationRequired")
+        } catch AuthError.emailVerificationRequired { }
+        fenceBackend.markEmailVerified(attemptEmailA)
+
+        // (e1) Concurrent sign-in while isLoading is true is rejected without mutating in-flight isLoading; signOut() invalidates in-flight attempt
+        fenceBackend.armSignInBarrier()
+        let attemptTask1 = Task { @MainActor in
+            do {
+                try await fenceManager.signInWithEmail(email: attemptEmailA, password: password)
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
+        }
+        await fenceBackend.waitForSignInEntry()
+        check(fenceManager.isLoading, "In-flight signInWithEmail must hold isLoading == true")
+        do {
+            try await fenceManager.signInWithEmail(email: attemptEmailB, password: password)
+            preconditionFailure("Concurrent signInWithEmail while isLoading must be rejected")
+        } catch AuthError.backendError { }
+        do {
+            try await fenceManager.signInWithGoogle(identity: GoogleUserIdentity(
+                email: fenceEmailB,
+                displayName: "Concurrent Google",
+                subjectId: "fence-sub-b",
+                emailVerified: true,
+                idToken: fenceIdTokB,
+                accessToken: fenceAccTokB
+            ))
+            preconditionFailure("Concurrent signInWithGoogle while isLoading must be rejected")
+        } catch AuthError.backendError { }
+        check(fenceManager.isLoading, "Rejected concurrent auth calls must not clear in-flight isLoading")
+        fenceManager.signOut()
+        check(!fenceManager.isLoading, "signOut() resets isLoading immediately")
+        fenceBackend.releaseSignInBarrier()
+        let attempt1Cancelled = await attemptTask1.value
+        check(attempt1Cancelled, "In-flight sign-in invalidated by signOut() must abort cleanly")
+        check(!fenceManager.isAuthenticated && fenceManager.currentUser == nil && fenceManager.firebaseSession == nil, "Invalidated sign-in must not resurrect signed-out session")
+        check(try fenceStorage.getActiveSessionEmail() == nil && fenceCreds.values["firebase_auth_session_v1"] == nil, "Invalidated sign-in must not persist session storage")
+
+        // (e2) Stale sign-in #1 completing after User B signs in must NOT hijack User B's active session
+        fenceBackend.armSignInBarrier()
+        let attemptTask2 = Task { @MainActor in
+            do {
+                try await fenceManager.signInWithEmail(email: attemptEmailA, password: password)
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
+        }
+        await fenceBackend.waitForSignInEntry()
+        fenceManager.signOut()
+        try await fenceManager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: fenceEmailB,
+            displayName: "Fence Beta Winner",
+            subjectId: "fence-sub-b",
+            emailVerified: true,
+            idToken: fenceIdTokB,
+            accessToken: fenceAccTokB
+        ))
+        let winnerSessionID = fenceManager.sessionID
+        fenceBackend.releaseSignInBarrier()
+        let attempt2Cancelled = await attemptTask2.value
+        check(attempt2Cancelled, "Stale sign-in completing after User B signs in must abort via authAttemptID")
+        check(fenceManager.isAuthenticated && fenceManager.currentUser?.email == fenceEmailB && fenceManager.sessionID == winnerSessionID, "Stale sign-in must not hijack User B's active session")
+        check(try fenceStorage.getActiveSessionEmail() == fenceEmailB && fenceStorage.getFirebaseSession()?.email == fenceEmailB, "Stale sign-in must not overwrite User B's stored session")
+        check(fenceState.currentUser?.email == fenceEmailB, "AppState stays bound to User B")
+        print("PASS: validFirebaseSession fencing, revocation-guarded storage, performCloudSync UID check, tracked launchRefreshTask cancellation, and authAttemptID serialization")
     }
 }

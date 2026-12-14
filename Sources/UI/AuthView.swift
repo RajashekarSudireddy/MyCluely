@@ -308,6 +308,7 @@ public struct AuthView: View {
 
     private var googleAuthButton: some View {
         Button(action: {
+            guard !authManager.isLoading else { return }
             withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                 authManager.showGoogleSheet = true
             }
@@ -328,6 +329,8 @@ public struct AuthView: View {
             )
         }
         .buttonStyle(.plain)
+        .disabled(authManager.isLoading)
+        .opacity(authManager.isLoading ? 0.6 : 1.0)
     }
 
     // MARK: - Footer Toggle
@@ -378,6 +381,7 @@ public struct AuthView: View {
     // MARK: - Submission
 
     private func submitForm() {
+        guard !authManager.isLoading else { return }
         Task {
             do {
                 if activeTab == .signIn {

@@ -232,9 +232,12 @@ public final class AuthStorage: @unchecked Sendable {
         }
     }
 
-    public func saveFirebaseSession(_ session: FirebaseAuthSession) throws {
+    public func saveFirebaseSession(_ session: FirebaseAuthSession, allowWhenRevoked: Bool = false) throws {
         try queue.sync {
             try migrateInternal()
+            if !allowWhenRevoked && defaults.bool(forKey: "mycluely_session_revoked") {
+                throw AuthError.sessionRevoked
+            }
             let data = try JSONEncoder().encode(session)
             try writeVerified(firebaseSessionKey, data: data)
         }
