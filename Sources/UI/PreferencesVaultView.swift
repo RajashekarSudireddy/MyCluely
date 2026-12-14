@@ -1138,7 +1138,7 @@ public struct PreferencesVaultView: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3.5)
                     .background(Theme.primaryBlue, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .disabled(isRetryingCloudSync)
+                    .disabled(isRetryingCloudSync || appState.authManager.isDeletingAccount)
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 7)
@@ -1625,6 +1625,7 @@ public struct PreferencesVaultView: View {
 
                 HStack(spacing: 10) {
                     Button(action: {
+                        guard !isDeletingAccount, !appState.authManager.isDeletingAccount else { return }
                         Task { @MainActor in
                             await appState.signOutAsync()
                         }
@@ -1645,6 +1646,7 @@ public struct PreferencesVaultView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .disabled(isDeletingAccount || appState.authManager.isDeletingAccount)
 
                     Button(action: {
                         accountActionError = nil
@@ -1666,7 +1668,7 @@ public struct PreferencesVaultView: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(isDeletingAccount)
+                    .disabled(isDeletingAccount || appState.authManager.isDeletingAccount)
                 }
             } else {
                 Text("Sign in to view account details and encrypted vault sync status.")
@@ -1747,7 +1749,7 @@ public struct PreferencesVaultView: View {
                         .stitchCard(background: Theme.surfaceHigh, cornerRadius: 7, borderColor: Theme.borderMedium)
                     }
                     .buttonStyle(.plain)
-                    .disabled(isRetryingCloudSync)
+                    .disabled(isRetryingCloudSync || appState.authManager.isDeletingAccount)
                 }
             }
         }
@@ -2020,7 +2022,7 @@ public struct PreferencesVaultView: View {
     }
 
     private func retryCloudSync() {
-        guard !isRetryingCloudSync else { return }
+        guard !isRetryingCloudSync, !appState.authManager.isDeletingAccount else { return }
         isRetryingCloudSync = true
         Task { @MainActor in
             defer { isRetryingCloudSync = false }

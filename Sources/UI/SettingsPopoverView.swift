@@ -176,6 +176,7 @@ public struct SettingsPopoverView: View {
                         Spacer(minLength: 4)
 
                         Button(action: {
+                            guard !isDeletingAccount, !appState.authManager.isDeletingAccount else { return }
                             isPresented = false
                             Task { @MainActor in
                                 await appState.signOutAsync()
@@ -197,6 +198,7 @@ public struct SettingsPopoverView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .disabled(isDeletingAccount || appState.authManager.isDeletingAccount)
                         .help("Sign out and lock application")
                     }
 
@@ -215,7 +217,7 @@ public struct SettingsPopoverView: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(Theme.errorCoral)
                         .buttonStyle(.plain)
-                        .disabled(isDeletingAccount)
+                        .disabled(isDeletingAccount || appState.authManager.isDeletingAccount)
                         .help("Permanently remove this account and its saved API keys")
                     }
                 }

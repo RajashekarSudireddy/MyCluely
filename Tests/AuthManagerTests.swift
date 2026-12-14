@@ -41,12 +41,19 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     var failNextDeleteAuthError: AuthError?
     var deletedUids: [String] = []
     var overrideNextRefreshedUid: String?
+    var lastUpsertRequireExistingDocument: Bool?
     private var suspendNextRefresh = false
     private var refreshResumeContinuation: CheckedContinuation<Void, Never>?
     private var refreshEnteredContinuation: CheckedContinuation<Void, Never>?
     private var suspendNextSignIn = false
     private var signInResumeContinuation: CheckedContinuation<Void, Never>?
     private var signInEnteredContinuation: CheckedContinuation<Void, Never>?
+    private var suspendNextUpsert = false
+    private var upsertResumeContinuation: CheckedContinuation<Void, Error>?
+    private var upsertEnteredContinuation: CheckedContinuation<Void, Never>?
+    private var suspendNextDeleteAuth = false
+    private var deleteAuthResumeContinuation: CheckedContinuation<Void, Never>?
+    private var deleteAuthEnteredContinuation: CheckedContinuation<Void, Never>?
 
     private func syncLocked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
@@ -97,6 +104,54 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
         let cont = syncLocked { () -> CheckedContinuation<Void, Never>? in
             let c = signInResumeContinuation
             signInResumeContinuation = nil
+            return c
+        }
+        cont?.resume()
+    }
+
+    func armUpsertBarrier() {
+        syncLocked { suspendNextUpsert = true }
+    }
+
+    func waitForUpsertEntry() async {
+        await withCheckedContinuation { cont in
+            let alreadyEntered = syncLocked { () -> Bool in
+                if upsertResumeContinuation != nil { return true }
+                upsertEnteredContinuation = cont
+                return false
+            }
+            if alreadyEntered { cont.resume() }
+        }
+    }
+
+    func releaseUpsertBarrier() {
+        let cont = syncLocked { () -> CheckedContinuation<Void, Error>? in
+            let c = upsertResumeContinuation
+            upsertResumeContinuation = nil
+            return c
+        }
+        cont?.resume()
+    }
+
+    func armDeleteAuthBarrier() {
+        syncLocked { suspendNextDeleteAuth = true }
+    }
+
+    func waitForDeleteAuthEntry() async {
+        await withCheckedContinuation { cont in
+            let alreadyEntered = syncLocked { () -> Bool in
+                if deleteAuthResumeContinuation != nil { return true }
+                deleteAuthEnteredContinuation = cont
+                return false
+            }
+            if alreadyEntered { cont.resume() }
+        }
+    }
+
+    func releaseDeleteAuthBarrier() {
+        let cont = syncLocked { () -> CheckedContinuation<Void, Never>? in
+            let c = deleteAuthResumeContinuation
+            deleteAuthResumeContinuation = nil
             return c
         }
         cont?.resume()
@@ -300,6 +355,24 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
     }
 
     func deleteAuthAccount(idToken: String) async throws {
+        let shouldSuspend = syncLocked { () -> Bool in
+            if suspendNextDeleteAuth {
+                suspendNextDeleteAuth = false
+                return true
+            }
+            return false
+        }
+        if shouldSuspend {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let enteredCont = syncLocked { () -> CheckedContinuation<Void, Never>? in
+                    deleteAuthResumeContinuation = cont
+                    let c = deleteAuthEnteredContinuation
+                    deleteAuthEnteredContinuation = nil
+                    return c
+                }
+                enteredCont?.resume()
+            }
+        }
         try syncLocked {
             if let err = failNextDeleteAuthError {
                 failNextDeleteAuthError = nil
@@ -324,11 +397,48 @@ final class MockFirebaseBackend: FirebaseBackendClient, @unchecked Sendable {
         }
     }
 
-    func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String) async throws {
+    func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String, requireExistingDocument: Bool) async throws {
+        let shouldSuspend = syncLocked { () -> Bool in
+            if suspendNextUpsert {
+                suspendNextUpsert = false
+                return true
+            }
+            return false
+        }
+        if shouldSuspend {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    let alreadyCancelled = Task.isCancelled
+                    let enteredCont = syncLocked { () -> CheckedContinuation<Void, Never>? in
+                        if !alreadyCancelled {
+                            upsertResumeContinuation = cont
+                        }
+                        let c = upsertEnteredContinuation
+                        upsertEnteredContinuation = nil
+                        return c
+                    }
+                    enteredCont?.resume()
+                    if alreadyCancelled {
+                        cont.resume(throwing: CancellationError())
+                    }
+                }
+            } onCancel: {
+                let cont = syncLocked { () -> CheckedContinuation<Void, Error>? in
+                    let c = upsertResumeContinuation
+                    upsertResumeContinuation = nil
+                    return c
+                }
+                cont?.resume(throwing: CancellationError())
+            }
+        }
         try syncLocked {
+            lastUpsertRequireExistingDocument = requireExistingDocument
             if let err = failNextUpsertError {
                 failNextUpsertError = nil
                 throw err
+            }
+            if requireExistingDocument && documentsByUid[document.uid] == nil {
+                throw AuthError.backendError("Firestore document no longer exists (HTTP 404).")
             }
             documentsByUid[document.uid] = document
         }
@@ -1923,5 +2033,157 @@ struct AuthManagerTestsRunner {
         check(try fenceStorage.getActiveSessionEmail() == fenceEmailB && fenceStorage.getFirebaseSession()?.email == fenceEmailB, "Stale sign-in must not overwrite User B's stored session")
         check(fenceState.currentUser?.email == fenceEmailB, "AppState stays bound to User B")
         print("PASS: validFirebaseSession fencing, revocation-guarded storage, performCloudSync UID check, tracked launchRefreshTask cancellation, and authAttemptID serialization")
+
+        // Regression suite (Fix 6): Firestore currentDocument.exists=true precondition, cloudSyncTask cleanup, cancelling timeout, instant signOutAsync revocation, and deletion barriers
+        // 0. REST URL query parameter verification for requireExistingDocument
+        let restService = FirebaseRESTBackendService(config: parsedConfig)
+        let updateOnlyURL = restService.upsertUserDocumentURL(uid: "uid-precond", requireExistingDocument: true)
+        let upsertCreateURL = restService.upsertUserDocumentURL(uid: "uid-precond", requireExistingDocument: false)
+        check(updateOnlyURL.absoluteString.contains("currentDocument.exists=true"), "requireExistingDocument == true must append currentDocument.exists=true")
+        check(!upsertCreateURL.absoluteString.contains("currentDocument.exists"), "requireExistingDocument == false must omit currentDocument.exists")
+
+        let f6Suite = suiteName + ".fix6-sync-delete"
+        let f6Defaults = UserDefaults(suiteName: f6Suite)!
+        defer { f6Defaults.removePersistentDomain(forName: f6Suite) }
+        let f6Creds = MemoryCredentials()
+        let f6Storage = AuthStorage(defaults: f6Defaults, credentials: f6Creds)
+        let f6Backend = MockFirebaseBackend()
+        let f6Manager = AuthManager(storage: f6Storage, updatesAppState: true, firebaseBackend: f6Backend)
+        let f6State = AppState(authManager: f6Manager, defaults: f6Defaults)
+        f6Manager.onAuthStateChanged = { [weak f6State] (_: Bool) in
+            f6State?.synchronizeAuthentication()
+        }
+        let f6EmailA = ["fix6-alpha", "example.com"].joined(separator: "@")
+        let f6EmailB = ["fix6-beta", "example.com"].joined(separator: "@")
+        let f6IdTokA = ["mock", "google", "id", "f6A"].joined(separator: "-")
+        let f6AccTokA = ["mock", "google", "acc", "f6A"].joined(separator: "-")
+        let f6IdTokB = ["mock", "google", "id", "f6B"].joined(separator: "-")
+        let f6AccTokB = ["mock", "google", "acc", "f6B"].joined(separator: "-")
+
+        try await f6Manager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: f6EmailA,
+            displayName: "Fix6 Alpha",
+            subjectId: "f6-sub-a",
+            emailVerified: true,
+            idToken: f6IdTokA,
+            accessToken: f6AccTokA
+        ))
+        check(f6Backend.lastUpsertRequireExistingDocument == false, "completeFirebaseSignIn uses requireExistingDocument: false")
+        let f6UidA = f6Manager.firebaseSession!.uid
+
+        // (a) cloudSyncTask resets to nil on completion
+        await f6Manager.syncCloudState(settings: f6State.currentSyncedSettings())
+        check(!f6Manager.hasPendingCloudSync, "cloudSyncTask must reset to nil after syncCloudState completes")
+        check(f6Backend.lastUpsertRequireExistingDocument == true, "performCloudSync must send requireExistingDocument: true")
+
+        // (b) waitForPendingCloudSync(timeoutSeconds: 0.15) cancels a stalled sync task and returns promptly (< 1s)
+        f6Backend.armUpsertBarrier()
+        try f6Manager.saveGeminiApiKey("fix6-stalled-key")
+        await f6Backend.waitForUpsertEntry()
+        check(f6Manager.hasPendingCloudSync, "Stalled sync task is actively tracked")
+        let timeoutStart = Date()
+        await f6Manager.waitForPendingCloudSync(timeoutSeconds: 0.15)
+        let timeoutElapsed = Date().timeIntervalSince(timeoutStart)
+        check(timeoutElapsed < 1.0, "waitForPendingCloudSync must cancel stalled sync and return promptly")
+        check(!f6Manager.hasPendingCloudSync, "Cancelled stalled sync task clears cloudSyncTask to nil")
+
+        // (c) signOutAsync revokes local session storage and clears isAuthenticated / RAM state BEFORE awaiting delayed cloud flush, while still flushing pending settings with requireExistingDocument: true
+        f6State.liveTranscript = "Sensitive call transcript"
+        f6State.history = [QAItem(question: "Private Q", answer: "Private A", status: .completed)]
+        f6State.audioSource = .both
+        f6State.aiProvider = .openAI
+        check(f6Manager.hasPendingCloudSync, "Settings edit schedules pending cloud sync")
+        f6Backend.armUpsertBarrier()
+        let signOutTask = Task { @MainActor in
+            await f6State.signOutAsync()
+        }
+        await f6Backend.waitForUpsertEntry()
+        // While the network flush is STILL blocked in flight, local revocation and RAM wipe must ALREADY be complete!
+        check(!f6Manager.isAuthenticated && f6Manager.currentUser == nil && f6Manager.firebaseSession == nil, "signOutAsync must clear auth state synchronously before awaiting cloud flush")
+        check(f6State.apiKey.isEmpty && f6State.liveTranscript.isEmpty && f6State.history.isEmpty, "signOutAsync must wipe RAM keys and presentation state before awaiting cloud flush")
+        check(try f6Storage.getActiveSessionEmail() == nil && f6Storage.getFirebaseSession() == nil && f6Creds.values["firebase_auth_session_v1"] == nil, "signOutAsync must persist local revocation tombstone and clear tokens before awaiting cloud flush")
+        check(f6Defaults.bool(forKey: "mycluely_session_revoked") == true, "mycluely_session_revoked must be true before awaiting cloud flush")
+        f6Backend.releaseUpsertBarrier()
+        await signOutTask.value
+        check(f6Backend.lastUpsertRequireExistingDocument == true, "Post-sign-out flush must use requireExistingDocument: true")
+        check(
+            f6Backend.documentsByUid[f6UidA]?.settings?.audioSource == AudioSourceType.both.rawValue
+                && f6Backend.documentsByUid[f6UidA]?.settings?.aiProvider == AIProvider.openAI.rawValue,
+            "Post-sign-out flush still delivers snapshotted pending settings to Firestore"
+        )
+
+        // (d1) deleteCurrentAccountAsync cancels & drains queued sync, blocks new syncs during deletion, and prevents deleted doc resurrection via requireExistingDocument: true
+        try await f6Manager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: f6EmailA,
+            displayName: "Fix6 Alpha",
+            subjectId: "f6-sub-a",
+            emailVerified: true,
+            idToken: f6IdTokA,
+            accessToken: f6AccTokA
+        ))
+        let preDeleteDoc = f6Backend.documentsByUid[f6UidA]!
+        let preDeleteToken = f6Manager.firebaseSession!.idToken
+        // Queue a stalled cloud sync right before deleting account
+        f6Backend.armUpsertBarrier()
+        try f6Manager.saveGeminiApiKey("fix6-pre-delete-key")
+        await f6Backend.waitForUpsertEntry()
+        f6Backend.armDeleteAuthBarrier()
+        let deleteTask = Task { @MainActor in
+            try await f6State.deleteAccountAsync()
+        }
+        await f6Backend.waitForDeleteAuthEntry()
+        check(f6Manager.isDeletingAccount, "isDeletingAccount must be true while deletion is in progress")
+        check(!f6Manager.hasPendingCloudSync, "deleteCurrentAccountAsync must cancel and drain queued cloudSyncTask before cloud deletion")
+        // Attempted syncs and key writes while deleting must be blocked
+        f6Manager.scheduleCloudSettingsSync(.defaults)
+        check(!f6Manager.hasPendingCloudSync, "scheduleCloudSettingsSync must be rejected while isDeletingAccount")
+        await f6Manager.retryCloudSync()
+        check(f6Backend.documentsByUid[f6UidA] == nil, "retryCloudSync must not recreate deleted Firestore doc while deleting")
+        do {
+            try f6Manager.saveGeminiApiKey("blocked-during-delete")
+            preconditionFailure("saveProviderApiKey must throw while isDeletingAccount")
+        } catch AuthError.backendError { }
+        // Direct requireExistingDocument: true update against deleted doc must fail and not resurrect it
+        do {
+            try await f6Backend.upsertUserDocument(preDeleteDoc, idToken: preDeleteToken, requireExistingDocument: true)
+            preconditionFailure("Update-only upsert with requireExistingDocument: true must fail on deleted document")
+        } catch AuthError.backendError { }
+        check(f6Backend.documentsByUid[f6UidA] == nil, "Deleted Firestore document must not be resurrected")
+        f6Backend.releaseDeleteAuthBarrier()
+        try await deleteTask.value
+        check(!f6Manager.isDeletingAccount && !f6Manager.isAuthenticated && f6Backend.documentsByUid[f6UidA] == nil, "deleteCurrentAccountAsync finishes cleanly and resets isDeletingAccount")
+
+        // (d2) Stale deleteCurrentAccountAsync must NOT sign out or wipe User B if User A signed out and User B signed in mid-delete
+        try await f6Manager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: f6EmailA,
+            displayName: "Fix6 Alpha 2",
+            subjectId: "f6-sub-a",
+            emailVerified: true,
+            idToken: f6IdTokA,
+            accessToken: f6AccTokA
+        ))
+        f6Backend.armDeleteAuthBarrier()
+        let staleDeleteTask = Task { @MainActor in
+            try? await f6State.deleteAccountAsync()
+        }
+        await f6Backend.waitForDeleteAuthEntry()
+        f6Manager.signOut()
+        try await f6Manager.signInWithGoogle(identity: GoogleUserIdentity(
+            email: f6EmailB,
+            displayName: "Fix6 Beta",
+            subjectId: "f6-sub-b",
+            emailVerified: true,
+            idToken: f6IdTokB,
+            accessToken: f6AccTokB
+        ))
+        try f6Manager.saveGeminiApiKey("user-b-protected-key")
+        f6State.history = [QAItem(question: "User B Q", answer: "User B A", status: .completed)]
+        let userBSessionID = f6Manager.sessionID
+        f6Backend.releaseDeleteAuthBarrier()
+        await staleDeleteTask.value
+        check(f6Manager.isAuthenticated && f6Manager.sessionID == userBSessionID && f6Manager.currentUser?.email == f6EmailB, "Stale User A deletion must not sign out User B")
+        check(f6State.apiKey == "user-b-protected-key" && f6State.history.count == 1, "Stale AppState.deleteAccountAsync must not wipe User B's keys or history")
+        check(!f6Manager.isDeletingAccount, "isDeletingAccount stays false for User B after User A's stale delete exits")
+        print("PASS: Firestore currentDocument.exists=true precondition, cloudSyncTask cleanup, cancelling timeout, instant signOutAsync revocation, and deletion barriers")
     }
 }

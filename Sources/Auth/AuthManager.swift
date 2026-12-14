@@ -20,12 +20,14 @@ public final class AuthManager: ObservableObject {
     @Published public var showGoogleSheet: Bool = false
     @Published public private(set) var firebaseSession: FirebaseAuthSession?
     @Published public private(set) var cloudSyncState: CloudSyncState = .idle
+    @Published public private(set) var isDeletingAccount: Bool = false
 
     public var onAuthStateChanged: ((Bool) -> Void)?
 
     public private(set) var sessionID = UUID()
 
     public var isFirebaseConfigured: Bool { firebaseBackend != nil }
+    public var hasPendingCloudSync: Bool { cloudSyncTask != nil }
 
     private let storage: AuthStorage
     private let updatesAppState: Bool
@@ -33,7 +35,11 @@ public final class AuthManager: ObservableObject {
     private weak var boundAppState: AppState?
     private var targetAppState: AppState { boundAppState ?? AppState.shared }
     private var cloudSyncTask: Task<Void, Never>?
+    private var cloudSyncTaskID: UInt64 = 0
+    private var pendingSignOutFlushTask: Task<Void, Never>?
+    private var pendingSignOutFlushTaskID: UInt64 = 0
     private var launchRefreshTask: Task<Void, Never>?
+    private var deletingSessionID: UUID?
     private var authAttemptID: UInt64 = 0
     private var lastKnownCreatedAt: Date?
     private var lastKnownSettings: SyncedUserSettings?
@@ -639,7 +645,7 @@ public final class AuthManager: ObservableObject {
             try? await backend.deleteUserDocument(uid: session.uid, idToken: session.idToken)
             try verifyAuthAttemptActive(attemptID)
         }
-        try await backend.upsertUserDocument(document, idToken: session.idToken)
+        try await backend.upsertUserDocument(document, idToken: session.idToken, requireExistingDocument: false)
         try verifyAuthAttemptActive(attemptID)
 
         try storage.saveFirebaseSession(session, allowWhenRevoked: true)
@@ -674,6 +680,8 @@ public final class AuthManager: ObservableObject {
         cloudSyncTask = nil
         launchRefreshTask?.cancel()
         launchRefreshTask = nil
+        deletingSessionID = nil
+        isDeletingAccount = false
         self.firebaseSession = firebaseSession
         self.currentUser = account.toProfile()
         self.isAuthenticated = true
@@ -802,46 +810,91 @@ public final class AuthManager: ObservableObject {
     }
 
     public func retryCloudSync() async {
+        guard !isDeletingAccount else { return }
         await syncCloudState(settings: nil)
     }
 
-    public func waitForPendingCloudSync(timeoutSeconds: Double = 2.5) async {
-        guard let pending = cloudSyncTask else { return }
-        let clampedTimeout = max(0.1, timeoutSeconds)
-        await withTaskGroup(of: Void.self) { group in
+    private func awaitTask(_ pending: Task<Void, Never>, timeoutSeconds: Double) async {
+        let clampedTimeout = max(0.05, timeoutSeconds)
+        await withTaskGroup(of: Bool.self) { group in
             group.addTask {
-                await pending.value
+                await withTaskCancellationHandler {
+                    await pending.value
+                } onCancel: {
+                    pending.cancel()
+                }
+                return true
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: UInt64(clampedTimeout * 1_000_000_000))
+                return false
             }
-            await group.next()
+            let finishedBeforeTimeout = await group.next() ?? false
+            if !finishedBeforeTimeout {
+                pending.cancel()
+            }
             group.cancelAll()
         }
     }
 
+    public func waitForPendingCloudSync(timeoutSeconds: Double = 2.5) async {
+        let tasks = [cloudSyncTask, pendingSignOutFlushTask].compactMap { $0 }
+        guard !tasks.isEmpty else { return }
+        let clampedTimeout = max(0.05, timeoutSeconds)
+        let deadline = Date().addingTimeInterval(clampedTimeout)
+        for task in tasks {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                task.cancel()
+                continue
+            }
+            await awaitTask(task, timeoutSeconds: remaining)
+        }
+    }
+
     public func scheduleCloudSettingsSync(_ settings: SyncedUserSettings) {
+        guard !isDeletingAccount else { return }
         self.lastKnownSettings = settings
         guard firebaseBackend != nil, firebaseSession != nil, isAuthenticated else { return }
         cloudSyncTask?.cancel()
+        cloudSyncTaskID &+= 1
+        let taskID = cloudSyncTaskID
         cloudSyncTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.cloudSyncTaskID == taskID {
+                    self.cloudSyncTask = nil
+                }
+            }
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, !self.isDeletingAccount else { return }
             await self.performCloudSync(settings: settings)
         }
     }
 
     public func syncCloudState(settings: SyncedUserSettings? = nil) async {
+        guard !isDeletingAccount else { return }
         if let settings {
             self.lastKnownSettings = settings
         }
         cloudSyncTask?.cancel()
-        cloudSyncTask = nil
-        await performCloudSync(settings: settings)
+        cloudSyncTaskID &+= 1
+        let taskID = cloudSyncTaskID
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.cloudSyncTaskID == taskID {
+                    self.cloudSyncTask = nil
+                }
+            }
+            guard !Task.isCancelled, let self, !self.isDeletingAccount else { return }
+            await self.performCloudSync(settings: settings)
+        }
+        cloudSyncTask = task
+        await task.value
     }
 
     private func performCloudSync(settings: SyncedUserSettings? = nil) async {
-        guard let backend = firebaseBackend,
+        guard !isDeletingAccount,
+              let backend = firebaseBackend,
               let currentSession = firebaseSession,
               let user = currentUser,
               isAuthenticated else {
@@ -855,7 +908,7 @@ public final class AuthManager: ObservableObject {
                 using: backend,
                 expectedSessionID: capturedSessionID
             )
-            guard self.sessionID == capturedSessionID, self.isAuthenticated, !Task.isCancelled else { return }
+            guard !isDeletingAccount, self.sessionID == capturedSessionID, self.isAuthenticated, !Task.isCancelled else { return }
             guard activeSession.emailVerified else {
                 handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
                 return
@@ -893,8 +946,9 @@ public final class AuthManager: ObservableObject {
                 updatedAt: now,
                 lastLoginAt: liveUser.lastLoginAt
             )
-            try await backend.upsertUserDocument(document, idToken: activeSession.idToken)
-            guard self.sessionID == capturedSessionID, self.isAuthenticated, !Task.isCancelled else { return }
+            guard !isDeletingAccount, self.sessionID == capturedSessionID, self.isAuthenticated, !Task.isCancelled else { return }
+            try await backend.upsertUserDocument(document, idToken: activeSession.idToken, requireExistingDocument: true)
+            guard !isDeletingAccount, self.sessionID == capturedSessionID, self.isAuthenticated, !Task.isCancelled else { return }
             self.lastKnownCreatedAt = createdAt
             self.lastKnownSettings = effectiveSettings
             self.cloudSyncState = .synced(now)
@@ -905,7 +959,7 @@ public final class AuthManager: ObservableObject {
         } catch AuthError.emailNotVerified {
             handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
         } catch {
-            guard self.sessionID == capturedSessionID, self.isAuthenticated else { return }
+            guard !isDeletingAccount, self.sessionID == capturedSessionID, self.isAuthenticated else { return }
             self.cloudSyncState = .failed(error.localizedDescription)
         }
     }
@@ -952,6 +1006,9 @@ public final class AuthManager: ObservableObject {
     }
 
     private func saveProviderApiKey(_ apiKey: String, for provider: AIProvider) throws {
+        guard !isDeletingAccount else {
+            throw AuthError.backendError("Account deletion is in progress.")
+        }
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let email = currentUser?.email else { throw AuthError.unauthenticated }
         let normalized = trimmed.isEmpty ? nil : trimmed
@@ -985,8 +1042,15 @@ public final class AuthManager: ObservableObject {
 
         if firebaseBackend != nil, firebaseSession != nil {
             cloudSyncTask?.cancel()
+            cloudSyncTaskID &+= 1
+            let taskID = cloudSyncTaskID
             cloudSyncTask = Task { @MainActor [weak self] in
-                guard let self, !Task.isCancelled else { return }
+                defer {
+                    if let self, self.cloudSyncTaskID == taskID {
+                        self.cloudSyncTask = nil
+                    }
+                }
+                guard let self, !Task.isCancelled, !self.isDeletingAccount else { return }
                 await self.performCloudSync(settings: nil)
             }
         }
@@ -995,18 +1059,87 @@ public final class AuthManager: ObservableObject {
     // MARK: - Sign Out & Account Deletion
 
     public func signOutAsync() async {
-        if firebaseBackend != nil, firebaseSession != nil, isAuthenticated, cloudSyncTask != nil {
-            let pendingSettings = lastKnownSettings
-            cloudSyncTask?.cancel()
-            cloudSyncTask = nil
-            let flushTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.performCloudSync(settings: pendingSettings)
-            }
-            cloudSyncTask = flushTask
-            await waitForPendingCloudSync(timeoutSeconds: 2.5)
+        struct SignOutFlushSnapshot: Sendable {
+            let backend: any FirebaseBackendClient
+            let session: FirebaseAuthSession
+            let document: FirebaseUserDocument
         }
+
+        let flushSnapshot: SignOutFlushSnapshot? = {
+            guard !isDeletingAccount,
+                  let backend = firebaseBackend,
+                  let currentSession = firebaseSession,
+                  let user = currentUser,
+                  isAuthenticated,
+                  cloudSyncTask != nil,
+                  currentSession.uid == user.id else {
+                return nil
+            }
+            let now = Date()
+            let createdAt = lastKnownCreatedAt ?? user.createdAt
+            let effectiveSettings = lastKnownSettings
+                ?? (updatesAppState ? targetAppState.currentSyncedSettings() : nil)
+            guard let encrypted = try? EncryptedCloudCredentials.encrypt(
+                geminiApiKey: user.geminiApiKey,
+                openaiApiKey: user.openaiApiKey,
+                openRouterApiKey: user.openRouterApiKey,
+                uid: currentSession.uid,
+                projectId: backend.projectId,
+                updatedAt: now
+            ) else {
+                return nil
+            }
+            let document = FirebaseUserDocument(
+                uid: currentSession.uid,
+                email: user.email,
+                displayName: user.displayName,
+                avatarUrl: user.avatarUrl,
+                authProvider: user.authProvider,
+                settings: effectiveSettings,
+                encryptedCredentials: encrypted,
+                createdAt: createdAt,
+                updatedAt: now,
+                lastLoginAt: user.lastLoginAt
+            )
+            return SignOutFlushSnapshot(backend: backend, session: currentSession, document: document)
+        }()
+
+        // Revoke local session storage and clear RAM state synchronously BEFORE any network I/O.
         signOut()
+
+        guard let snapshot = flushSnapshot else { return }
+
+        pendingSignOutFlushTask?.cancel()
+        pendingSignOutFlushTaskID &+= 1
+        let flushID = pendingSignOutFlushTaskID
+        let flushTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.pendingSignOutFlushTaskID == flushID {
+                    self.pendingSignOutFlushTask = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                let effectiveSession: FirebaseAuthSession
+                if snapshot.session.isExpired || !snapshot.session.emailVerified {
+                    let refreshed = try await snapshot.backend.refreshSession(refreshToken: snapshot.session.refreshToken)
+                    guard !Task.isCancelled, refreshed.uid == snapshot.session.uid, refreshed.emailVerified else { return }
+                    effectiveSession = refreshed
+                } else {
+                    effectiveSession = snapshot.session
+                }
+                guard !Task.isCancelled else { return }
+                try await snapshot.backend.upsertUserDocument(
+                    snapshot.document,
+                    idToken: effectiveSession.idToken,
+                    requireExistingDocument: true
+                )
+            } catch {
+                // Best-effort post-sign-out flush; local session is already revoked.
+            }
+        }
+        pendingSignOutFlushTask = flushTask
+        await awaitTask(flushTask, timeoutSeconds: 2.5)
     }
 
     public func signOut() {
@@ -1065,6 +1198,9 @@ public final class AuthManager: ObservableObject {
     }
 
     public func deleteCurrentAccountAsync() async throws {
+        guard !isDeletingAccount else {
+            throw AuthError.backendError("Account deletion is already in progress.")
+        }
         guard isAuthenticated, let email = currentUser?.email else {
             let error = AuthError.unauthenticated
             self.errorMessage = error.localizedDescription
@@ -1072,11 +1208,32 @@ public final class AuthManager: ObservableObject {
         }
         let capturedSessionID = self.sessionID
         let targetUID = currentUser?.id
+        isDeletingAccount = true
+        deletingSessionID = capturedSessionID
+        defer {
+            if self.deletingSessionID == capturedSessionID {
+                self.deletingSessionID = nil
+                self.isDeletingAccount = false
+            }
+        }
+
         authAttemptID &+= 1
         launchRefreshTask?.cancel()
         launchRefreshTask = nil
+        let previousSync = cloudSyncTask
+        cloudSyncTask?.cancel()
+        cloudSyncTask = nil
+        pendingSignOutFlushTask?.cancel()
+        pendingSignOutFlushTask = nil
         if updatesAppState {
             targetAppState.onSessionStopRequested?()
+        }
+
+        if let previousSync {
+            await previousSync.value
+        }
+        guard self.sessionID == capturedSessionID, self.isAuthenticated else {
+            throw CancellationError()
         }
 
         var cloudAccountDeleted = false
@@ -1091,10 +1248,16 @@ public final class AuthManager: ObservableObject {
                     using: backend,
                     expectedSessionID: capturedSessionID
                 )
+                guard self.sessionID == capturedSessionID, self.isAuthenticated else {
+                    throw CancellationError()
+                }
                 guard activeSession.emailVerified else {
                     throw AuthError.emailNotVerified
                 }
                 try await backend.deleteUserDocument(uid: activeSession.uid, idToken: activeSession.idToken)
+                guard self.sessionID == capturedSessionID, self.isAuthenticated else {
+                    throw CancellationError()
+                }
                 try await backend.deleteAuthAccount(idToken: activeSession.idToken)
                 cloudAccountDeleted = true
             } catch is CancellationError {
@@ -1106,11 +1269,14 @@ public final class AuthManager: ObservableObject {
                 handleTerminalSessionError(.emailNotVerified, expectedSessionID: capturedSessionID)
                 throw AuthError.emailNotVerified
             } catch {
-                self.errorMessage = error.localizedDescription
+                if self.sessionID == capturedSessionID {
+                    self.errorMessage = error.localizedDescription
+                }
                 throw error
             }
         }
 
+        let stillSameSession = (self.sessionID == capturedSessionID && self.isAuthenticated)
         do {
             if firebaseBackend != nil, let uid = targetUID {
                 try storage.deleteFirebaseAccount(uid: uid)
@@ -1119,22 +1285,26 @@ public final class AuthManager: ObservableObject {
                 try storage.deleteAccount(email: email)
             }
         } catch {
-            if updatesAppState && cloudAccountDeleted {
+            if updatesAppState && cloudAccountDeleted && (stillSameSession || currentUser?.email.lowercased() != email.lowercased()) {
                 targetAppState.clearScopedPreferences(forEmail: email)
             }
             if cloudAccountDeleted && self.sessionID == capturedSessionID && self.isAuthenticated {
                 signOut()
             }
-            self.errorMessage = CredentialStorageError.unavailable.localizedDescription
+            if self.sessionID == capturedSessionID || !self.isAuthenticated {
+                self.errorMessage = CredentialStorageError.unavailable.localizedDescription
+            }
             throw error
         }
         if (try? storage.loadAccounts().isEmpty) == true && (try? storage.loadFirebaseAccounts().isEmpty) == true {
             try? storage.purgeLegacyKeys()
         }
-        if updatesAppState {
+        if updatesAppState && (stillSameSession || currentUser?.email.lowercased() != email.lowercased()) {
             targetAppState.clearScopedPreferences(forEmail: email)
         }
-        signOut()
+        if self.sessionID == capturedSessionID && self.isAuthenticated {
+            signOut()
+        }
     }
 
     // MARK: - Validation

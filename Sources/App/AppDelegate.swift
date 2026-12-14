@@ -337,6 +337,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
     
     @objc private func handleSignOut() {
+        guard !AuthManager.shared.isDeletingAccount else { return }
         Task { @MainActor [weak self] in
             await AppState.shared.signOutAsync()
             self?.showUnlockHUD()

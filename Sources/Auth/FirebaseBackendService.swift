@@ -417,8 +417,14 @@ public protocol FirebaseBackendClient: Sendable {
     func refreshSession(refreshToken: String) async throws -> FirebaseAuthSession
     func deleteAuthAccount(idToken: String) async throws
     func fetchUserDocument(uid: String, idToken: String) async throws -> FirebaseUserDocument?
-    func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String) async throws
+    func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String, requireExistingDocument: Bool) async throws
     func deleteUserDocument(uid: String, idToken: String) async throws
+}
+
+public extension FirebaseBackendClient {
+    func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String) async throws {
+        try await upsertUserDocument(document, idToken: idToken, requireExistingDocument: false)
+    }
 }
 
 // MARK: - Firebase REST Backend Implementation
@@ -739,8 +745,24 @@ public final class FirebaseRESTBackendService: FirebaseBackendClient, @unchecked
         return try decodeFirestoreUserDocument(from: data, fallbackUid: uid)
     }
 
-    public func upsertUserDocument(_ document: FirebaseUserDocument, idToken: String) async throws {
-        let url = userDocumentURL(uid: document.uid)
+    public func upsertUserDocumentURL(uid: String, requireExistingDocument: Bool) -> URL {
+        let baseURL = userDocumentURL(uid: uid)
+        guard requireExistingDocument,
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return baseURL
+        }
+        var queryItems = components.queryItems ?? []
+        queryItems.append(URLQueryItem(name: "currentDocument.exists", value: "true"))
+        components.queryItems = queryItems
+        return components.url ?? baseURL
+    }
+
+    public func upsertUserDocument(
+        _ document: FirebaseUserDocument,
+        idToken: String,
+        requireExistingDocument: Bool = false
+    ) async throws {
+        let url = upsertUserDocumentURL(uid: document.uid, requireExistingDocument: requireExistingDocument)
         var request = URLRequest(url: url)
         request.httpMethod = "PATCH"
         request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")

@@ -639,10 +639,13 @@ public final class AppState: ObservableObject {
     }
 
     public func signOutAsync() async {
+        let capturedSessionID = authManager.sessionID
         onSessionStopRequested?()
+        clearAccountPresentation()
+        await authManager.signOutAsync()
+        guard !authManager.isAuthenticated || authManager.sessionID == capturedSessionID else { return }
         isSigningOut = true
         defer { isSigningOut = false }
-        await authManager.signOutAsync()
         presentationSessionID = nil
         activePreferenceScope = nil
         clearAccountPresentation()
@@ -665,12 +668,17 @@ public final class AppState: ObservableObject {
     }
 
     public func deleteAccountAsync() async throws {
+        let capturedSessionID = authManager.sessionID
+        let deletedEmail = authManager.currentUser?.email
         onSessionStopRequested?()
+        try await authManager.deleteCurrentAccountAsync()
+        if let deletedEmail,
+           (!authManager.isAuthenticated || authManager.currentUser?.email.lowercased() != deletedEmail.lowercased()) {
+            clearScopedPreferences(forEmail: deletedEmail)
+        }
+        guard !authManager.isAuthenticated || authManager.sessionID == capturedSessionID else { return }
         isSigningOut = true
         defer { isSigningOut = false }
-        let deletedEmail = authManager.currentUser?.email
-        try await authManager.deleteCurrentAccountAsync()
-        if let deletedEmail { clearScopedPreferences(forEmail: deletedEmail) }
         presentationSessionID = nil
         activePreferenceScope = nil
         clearAccountPresentation()
