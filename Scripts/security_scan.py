@@ -27,6 +27,23 @@ PATTERNS = {
 }
 COMPILED = {name: re.compile(pattern) for name, pattern in PATTERNS.items()}
 GENERATED = {"node_modules", ".next", "out", ".build", "build", ".spm-test", ".tmp", "ModuleCache", "ModuleCache.noindex", "1MTWNDVONU6Q", ".taste-skill", "shots"}
+MAX_METADATA_BYTES = 10 * 1024 * 1024
+
+
+def has_symlink_component(base: Path, relative_subpath: str) -> bool:
+    current = base
+    for part in Path(relative_subpath).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def read_bounded_nofollow(path: Path, max_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read(max_bytes)
 
 
 def scan(data):
@@ -57,26 +74,36 @@ def main():
     repos = []
     errors = []
     for directory, dirs, files in os.walk(root, followlinks=False):
+        dir_path = Path(directory)
         if ".git" in dirs:
-            repos.append(Path(directory))
+            git_dir = dir_path / ".git"
             dirs.remove(".git")
+            if git_dir.is_symlink():
+                print(f"REVIEW symlink (review target): {git_dir.relative_to(root)}")
+            else:
+                repos.append(dir_path)
         # Scan local Git configuration and reflogs as text, as well as object contents.
-        if Path(directory) in repos:
+        if dir_path in repos:
+            git_dir = dir_path / ".git"
             for metadata in ["config", "COMMIT_EDITMSG", "logs/HEAD"]:
-                path = Path(directory) / ".git" / metadata
+                path = git_dir / metadata
+                if has_symlink_component(git_dir, metadata):
+                    print(f"REVIEW symlink (review target): {path.relative_to(root)}")
+                    continue
                 if path.is_file():
                     try:
-                        for category, line in sorted(set(scan(path.read_bytes()))):
+                        data = read_bounded_nofollow(path, MAX_METADATA_BYTES)
+                        for category, line in sorted(set(scan(data))):
                             print(f"REVIEW git-metadata-{category}: {path.relative_to(root)}:{line}")
                     except OSError:
                         errors.append(str(path.relative_to(root)))
         if not args.include_generated:
             dirs[:] = [d for d in dirs if d not in GENERATED]
         for filename in files:
-            path = Path(directory) / filename
+            path = dir_path / filename
             relative = path.relative_to(root)
             if path.is_symlink():
-                print(f"symlink (review target): {relative}")
+                print(f"REVIEW symlink (review target): {relative}")
                 continue
             generated = bool(set(relative.parts) & GENERATED) or path.suffix in {".swiftmodule", ".pcm", ".o"} or filename in {"main", "modules.timestamp", ".DS_Store"}
             if generated and not args.include_generated:
